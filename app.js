@@ -1,0 +1,712 @@
+/* PULSO — Mobile-first, offline-first setlists and metronome. No external dependencies. */
+const STORAGE_KEY = 'pulso-state-v1';
+const MIN_BPM = 30;
+const MAX_BPM = 300;
+const MAX_SONGS = 200;
+const BPM_STEPS = [-5, -1, 1, 5];
+
+const PATHS = {
+  waveform: '<path d="M2 12h2m3-4v8m4-12v16m4-12v8m4-5v2m3-5v8"/>',
+  music: '<path d="M9 18V5l12-2v13"/><ellipse cx="6" cy="18" rx="3" ry="2"/><ellipse cx="18" cy="16" rx="3" ry="2"/>',
+  play: '<path d="m8 5 12 7-12 7z" fill="currentColor" stroke-linejoin="round"/>',
+  pause: '<rect x="6" y="4" width="4" height="16" rx="1" fill="currentColor" stroke="none"/><rect x="14" y="4" width="4" height="16" rx="1" fill="currentColor" stroke="none"/>',
+  back: '<path d="M19 20 9 12l10-8v16ZM5 5v14"/>',
+  next: '<path d="m5 4 10 8-10 8V4Zm14 1v14"/>',
+  volume: '<path d="M11 5 6 9H2v6h4l5 4V5ZM15.5 8.5a5 5 0 0 1 0 7M19 5a10 10 0 0 1 0 14"/>',
+  grip: '<circle cx="9" cy="5" r="1"/><circle cx="15" cy="5" r="1"/><circle cx="9" cy="12" r="1"/><circle cx="15" cy="12" r="1"/><circle cx="9" cy="19" r="1"/><circle cx="15" cy="19" r="1"/>',
+  edit: '<path d="m16 5 3 3M4 20l4-.8L20 7a2.1 2.1 0 0 0-3-3L5 16l-1 4Z"/>',
+  plus: '<path d="M12 5v14M5 12h14"/>',
+  up: '<path d="m6 15 6-6 6 6"/>',
+  down: '<path d="m6 9 6 6 6-6"/>',
+  download: '<path d="M12 3v12m-4-4 4 4 4-4M4 17v3h16v-3"/>',
+  upload: '<path d="M12 16V4m-4 4 4-4 4 4M4 17v3h16v-3"/>',
+  copy: '<rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/>',
+  list: '<path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/>',
+  sliders: '<path d="M4 7h16M4 17h16M8 4v6M16 14v6"/>',
+  sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.42 1.42m11.3 11.3 1.42 1.42M2 12h2m16 0h2M4.93 19.07l1.42-1.42m11.3-11.3 1.42-1.42"/>',
+  check: '<path d="m4 12 5 5L20 6"/>',
+  alert: '<circle cx="12" cy="12" r="10"/><path d="M12 7v5m0 4h.01"/>',
+  headphones: '<path d="M3 14v-3a9 9 0 0 1 18 0v3M3 14h4v7H5a2 2 0 0 1-2-2v-5Zm14 0h4v5a2 2 0 0 1-2 2h-2v-7Z"/>'
+};
+function icon(name, size = 18) {
+  return `<svg width="${size}" height="${size}" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${PATHS[name] || PATHS.music}</svg>`;
+}
+function escapeHtml(value) {
+  return String(value ?? '').replace(/[&<>"']/g, char => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[char]));
+}
+function id() { return globalThis.crypto?.randomUUID?.() ?? `song-${Date.now()}-${Math.random().toString(36).slice(2)}`; }
+function seededSong(title, artist, bpm) { return {id: id(), title, artist, bpm, notes: ''}; }
+function initialSetlist() {
+  return {
+    id: id(),
+    name: 'Setlist final · Tocada',
+    updatedAt: new Date().toISOString(),
+    songs: [
+      seededSong('Hard to Explain', 'The Strokes', 164),
+      seededSong('Fluorescent Adolescent', 'Arctic Monkeys', 112),
+      seededSong('El Camino', 'TOURISTA', 158),
+      seededSong('Lobo-hombre en París', 'La Unión', 145),
+      seededSong('Mala Gente', 'Juanes', 96),
+      seededSong('You Only Live Once', 'The Strokes', 121),
+      seededSong('Por Qué No Se Van', 'Los Prisioneros', 151),
+      seededSong('El Tesoro', 'El Mató a un Policía Motorizado', 115),
+      seededSong('Reptilia', 'The Strokes', 158),
+      seededSong('Sexo', 'Los Prisioneros', 144),
+      seededSong('Te Lo Pido de Rodillas', 'Los Iracundos', 80),
+      seededSong('Ya No Quiero Más Ska', 'JAS', 163),
+      seededSong('Under Cover of Darkness', 'The Strokes', 200),
+      seededSong('California', 'Los Vaguens', 100),
+    ],
+    extras: [
+      seededSong('R U Mine?', 'Arctic Monkeys', 97),
+      seededSong('Take Me Out', 'Franz Ferdinand', 142),
+      seededSong('Don’t Look Back in Anger', 'Oasis', 81)
+    ]
+  };
+}
+function defaultState() {
+  const setlist = initialSetlist();
+  return {
+    version: 1, mode: 'show', volume: .57, beatsPerBar: 4, wakeEnabled: true,
+    currentSetlistId: setlist.id, activeSongId: setlist.songs[0].id,
+    setlists: [setlist]
+  };
+}
+function loadState() {
+  try {
+    const data = JSON.parse(localStorage.getItem(STORAGE_KEY));
+    if (!data || data.version !== 1 || !Array.isArray(data.setlists) || !data.setlists.length) return defaultState();
+    if (!data.setlists.every(list => list && Array.isArray(list.songs) && Array.isArray(list.extras))) return defaultState();
+    return {
+      ...data,
+      mode: data.mode === 'rehearsal' ? 'rehearsal' : 'show',
+      volume: Math.max(0, Math.min(1, Number(data.volume) || 0)),
+      beatsPerBar: [3,4,6].includes(data.beatsPerBar) ? data.beatsPerBar : 4,
+      wakeEnabled: data.wakeEnabled !== false
+    };
+  } catch { return defaultState(); }
+}
+let state = loadState();
+const app = document.getElementById('app');
+const toastEl = document.getElementById('toast');
+let toastTimer = null;
+let wakeLock = null;
+let wakeErrorShown = false;
+let drag = null;
+function currentSetlist() {
+  return state.setlists.find(item => item.id === state.currentSetlistId) || state.setlists[0];
+}
+function allSongs() { const list = currentSetlist(); return [...list.songs, ...list.extras]; }
+function activeSong() {
+  const songs = allSongs();
+  const active = songs.find(item => item.id === state.activeSongId);
+  return active || songs[0] || null;
+}
+function activeLocation() {
+  const list = currentSetlist();
+  const mainIdx = list.songs.findIndex(song => song.id === state.activeSongId);
+  if (mainIdx !== -1) return {section:'songs', index: mainIdx, count: list.songs.length};
+  const extraIdx = list.extras.findIndex(song => song.id === state.activeSongId);
+  if (extraIdx !== -1) return {section:'extras', index:extraIdx, count:list.extras.length};
+  return {section:'songs', index:0, count:list.songs.length};
+}
+function persist() {
+  currentSetlist().updatedAt = new Date().toISOString();
+  try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); }
+  catch { notify('No se pudo guardar. Exporta tu setlist como respaldo.', true); }
+}
+function notify(text, error = false) {
+  window.clearTimeout(toastTimer);
+  toastEl.textContent = text;
+  toastEl.className = error ? 'visible error' : 'visible';
+  toastTimer = window.setTimeout(() => { toastEl.className = ''; }, 3600);
+}
+function normalizeCurrentSong() {
+  if (!allSongs().some(song => song.id === state.activeSongId)) state.activeSongId = allSongs()[0]?.id || null;
+}
+
+class AudioMetronome {
+  constructor() {
+    this.context = null; this.master = null; this.playing = false;
+    this.interval = null; this.visualTimers = []; this.token = 0;
+    this.beat = 0; this.nextTime = 0; this.bpm = 120; this.beats = 4;
+  }
+  async start(bpm) {
+    if (bpm === null || !Number.isFinite(bpm)) return;
+    this.stop();
+    const token = this.token;
+    try {
+      const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+      if (!AudioContextClass) throw new Error('Audio no disponible');
+      if (!this.context) {
+        this.context = new AudioContextClass();
+        this.master = this.context.createGain();
+        this.master.connect(this.context.destination);
+      }
+      await this.context.resume(); // Must happen in response to a user gesture on iOS/Safari.
+      if (token !== this.token) return;
+      this.master.gain.cancelScheduledValues(this.context.currentTime);
+      this.master.gain.setValueAtTime(state.volume, this.context.currentTime);
+      this.bpm = bpm;
+      this.beats = state.beatsPerBar;
+      this.playing = true;
+      this.beat = 0;
+      this.nextTime = this.context.currentTime + .055;
+      this.schedule();
+      this.interval = window.setInterval(() => this.schedule(), 25);
+      render();
+      void ensureWakeLock();
+    } catch (error) {
+      console.error('Audio:', error);
+      this.stop();
+      notify('No se pudo iniciar el audio. Pulsa Play nuevamente.', true);
+      render();
+    }
+  }
+  schedule() {
+    if (!this.playing || !this.context) return;
+    const horizon = this.context.currentTime + .14;
+    while (this.nextTime < horizon) {
+      const time = this.nextTime;
+      this.scheduleClick(this.beat, time);
+      this.nextTime += 60 / this.bpm;
+      this.beat = (this.beat + 1) % this.beats;
+    }
+  }
+  scheduleClick(beat, when) {
+    const accent = beat === 0;
+    const oscillator = this.context.createOscillator();
+    const envelope = this.context.createGain();
+    oscillator.type = 'sine';
+    oscillator.frequency.setValueAtTime(accent ? 1700 : 1080, when);
+    envelope.gain.setValueAtTime(.0001, when);
+    envelope.gain.exponentialRampToValueAtTime(accent ? .68 : .36, when + .002);
+    envelope.gain.exponentialRampToValueAtTime(.0001, when + .046);
+    oscillator.connect(envelope);
+    envelope.connect(this.master);
+    oscillator.start(when);
+    oscillator.stop(when + .05);
+    oscillator.onended = () => { oscillator.disconnect(); envelope.disconnect(); };
+    const token = this.token;
+    const delay = Math.max(0, (when - this.context.currentTime) * 1000);
+    const timer = window.setTimeout(() => {
+      if (this.playing && this.token === token) updateBeatDot(beat);
+    }, delay);
+    this.visualTimers.push(timer);
+    if (this.visualTimers.length > 32) this.visualTimers.splice(0, this.visualTimers.length - 16);
+  }
+  setVolume(value) {
+    if (!this.master || !this.context) return;
+    this.master.gain.setTargetAtTime(value, this.context.currentTime, .012);
+  }
+  stop() {
+    this.token += 1;
+    this.playing = false;
+    if (this.interval) window.clearInterval(this.interval);
+    this.interval = null;
+    for (const timer of this.visualTimers) window.clearTimeout(timer);
+    this.visualTimers = [];
+    if (this.master && this.context) {
+      const now = this.context.currentTime;
+      this.master.gain.cancelScheduledValues(now);
+      this.master.gain.setValueAtTime(0, now);
+    }
+    updateBeatDot(-1);
+  }
+}
+const metronome = new AudioMetronome();
+function updateBeatDot(activeBeat) {
+  document.querySelectorAll('[data-beat]').forEach(el => {
+    el.classList.toggle('pulse', Number(el.dataset.beat) === activeBeat);
+  });
+}
+async function ensureWakeLock() {
+  if (!state.wakeEnabled || state.mode !== 'show' || document.visibilityState !== 'visible') return;
+  if (wakeLock || !('wakeLock' in navigator)) return;
+  try {
+    wakeLock = await navigator.wakeLock.request('screen');
+    wakeLock.addEventListener('release', () => { wakeLock = null; });
+  } catch {
+    if (!wakeErrorShown) { notify('El navegador no permitió mantener la pantalla encendida.', true); wakeErrorShown = true; }
+  }
+}
+async function releaseWakeLock() {
+  const old = wakeLock; wakeLock = null;
+  if (old) { try { await old.release(); } catch {} }
+}
+
+function renderPlayer() {
+  const song = activeSong();
+  if (!song) {
+    return `<div class="player-card"><p class="overline">METRÓNOMO</p><h2 class="track-title">Sin canciones</h2><p class="empty-message">Agrega una canción en modo Ensayo para comenzar.</p><button class="button primary" data-action="mode" data-mode="rehearsal">Ir a Ensayo</button></div>`;
+  }
+  const loc = activeLocation();
+  const free = song.bpm === null;
+  const ordinal = loc.section === 'extras' ? 'ADICIONAL' : 'EN ESCENA';
+  const place = loc.section === 'extras' ? `Extra ${loc.index+1} de ${loc.count}` : `${String(loc.index+1).padStart(2,'0')} / ${String(loc.count).padStart(2,'0')}`;
+  const playing = metronome.playing;
+  const beats = Array.from({length:state.beatsPerBar}, (_,i)=>`<span class="beat-dot ${i===0?'downbeat':''}" data-beat="${i}"></span>`).join('');
+  return `
+    <div class="player-card">
+      <div class="now-head"><span class="now-label">${ordinal}</span><span class="now-count">${place}</span></div>
+      <h2 class="track-title">${escapeHtml(song.title)}</h2>
+      <p class="track-artist">${escapeHtml(song.artist || 'Artista sin especificar')}</p>
+      ${song.notes ? `<p class="track-notes">${escapeHtml(song.notes)}</p>` : ''}
+      <div class="tempo-wrap"><div class="tempo-row">
+        <span class="tempo-number ${free?'free':''}">${free?'LIBRE':song.bpm}</span>
+        ${free?'':`<span class="tempo-unit">BPM</span>`}
+      </div>
+      <div class="beat-dots" aria-hidden="true">${free ? '' : beats}</div></div>
+      <div class="playback-controls">
+        <button class="transport-button skip" data-action="prev" aria-label="Canción anterior" title="Anterior">${icon('back',23)}</button>
+        <button class="transport-button play" data-action="toggle-play" aria-label="${playing?'Detener metrónomo':'Reproducir metrónomo'}" title="${free?'Tempo libre: sin metrónomo':(playing?'Detener':'Reproducir')}" ${free?'disabled':''}>${icon(playing?'pause':'play',32)}</button>
+        <button class="transport-button skip" data-action="next" aria-label="Siguiente canción" title="Siguiente">${icon('next',23)}</button>
+      </div>
+      <div class="tempo-editor">
+        <span class="tempo-editor-label">AJUSTAR BPM</span>
+        ${BPM_STEPS.map(step=>`<button class="tempo-button" data-action="adjust-bpm" data-step="${step}" ${free?'disabled':''} aria-label="${step > 0 ? 'Sumar' : 'Restar'} ${Math.abs(step)} BPM">${step>0?'+':''}${step}</button>`).join('')}
+      </div>
+      <div class="player-divider"></div>
+      <div class="player-settings">
+        <label class="volume-group" aria-label="Volumen del metrónomo">${icon('volume',18)}<input id="volume-slider" aria-label="Volumen" data-input="volume" type="range" min="0" max="100" value="${Math.round(state.volume*100)}"><span class="bars-label" id="volume-number">${Math.round(state.volume*100)}%</span></label>
+        <div class="bars-group"><span class="bars-label">Compás</span><button class="bars-button" data-action="cycle-bars" aria-label="Cambiar compás">${state.beatsPerBar===6?'6/8':`${state.beatsPerBar}/4`}</button></div>
+      </div>
+      <div class="wake-row">
+        <span class="player-tip">${free?'Sin tempo fijo · reproduce a tu ritmo':'Clic continuo · primer tiempo acentuado'}</span>
+        <button class="wake-button ${state.wakeEnabled?'is-on':''}" data-action="toggle-wake" aria-pressed="${state.wakeEnabled}" title="Mantener pantalla encendida cuando sea posible">${icon('sun',14)} Pantalla ${state.wakeEnabled?'activa':'normal'}</button>
+      </div>
+    </div>`;
+}
+function showQueueSong(song, index, extra = false) {
+  const selected = activeSong()?.id === song.id;
+  return `<button class="queue-row ${selected?'active':''}" data-action="select-song" data-id="${escapeHtml(song.id)}" aria-current="${selected?'true':'false'}">
+    <span class="queue-index">${extra?'↳':String(index+1).padStart(2,'0')}</span>
+    <span class="queue-info"><span class="queue-name">${escapeHtml(song.title)}</span><span class="queue-artist">${escapeHtml(song.artist)}</span></span>
+    <span class="queue-bpm">${song.bpm === null?'LIBRE':song.bpm}<small>${song.bpm === null?'TEMPO':'BPM'}</small></span>
+  </button>`;
+}
+function renderShowQueue() {
+  const list = currentSetlist();
+  return `<div class="songs-card">
+    <div class="songs-card-head"><h2 class="section-title">Orden de salida</h2><span class="section-count">${list.songs.length} canciones</span></div>
+    <div class="queue-scroll">
+      <div class="queue-section-label first">SET PRINCIPAL</div>
+      <div class="queue-list">${list.songs.length ? list.songs.map((song,i)=>showQueueSong(song,i)).join('') : '<p class="empty-message">El setlist principal está vacío.</p>'}</div>
+      ${list.extras.length ? `<div class="queue-section-label">ADICIONALES · ${list.extras.length}</div><div class="queue-list">${list.extras.map((song,i)=>showQueueSong(song,i,true)).join('')}</div>` : ''}
+    </div>
+  </div>`;
+}
+function renderEditSong(song, index, section, size) {
+  const selected = activeSong()?.id === song.id;
+  return `<div class="edit-row ${selected?'active':''}" data-edit-row="${escapeHtml(song.id)}" data-section="${section}">
+    <button class="drag-handle" data-drag-handle="true" aria-label="Arrastrar ${escapeHtml(song.title)}" title="Mantén y arrastra para reordenar">${icon('grip',17)}</button>
+    <div class="edit-info"><span class="edit-name">${escapeHtml(song.title)}</span><span class="edit-artist">${escapeHtml(song.artist)}${song.notes?' · tiene notas':''}</span></div>
+    <span class="edit-bpm ${song.bpm===null?'free':''}">${song.bpm===null?'LIBRE':song.bpm}</span>
+    <div class="edit-row-buttons">
+      <button class="row-button" data-action="move" data-id="${escapeHtml(song.id)}" data-direction="-1" data-section="${section}" aria-label="Subir ${escapeHtml(song.title)}" ${index===0?'disabled':''}>${icon('up',15)}</button>
+      <button class="row-button" data-action="move" data-id="${escapeHtml(song.id)}" data-direction="1" data-section="${section}" aria-label="Bajar ${escapeHtml(song.title)}" ${index===size-1?'disabled':''}>${icon('down',15)}</button>
+    </div>
+    <button class="edit-button" data-action="edit-song" data-id="${escapeHtml(song.id)}" aria-label="Editar ${escapeHtml(song.title)}">${icon('edit',16)}</button>
+  </div>`;
+}
+function renderEditSection(section, title) {
+  const songs = currentSetlist()[section];
+  return `<section class="edit-section">
+    <div class="edit-section-head"><div class="edit-section-title">${title} <span>(${songs.length})</span></div><button class="button small quiet" data-action="new-song" data-section="${section}">${icon('plus',12)} Agregar</button></div>
+    <div class="edit-list" data-list-section="${section}">
+      ${songs.length?songs.map((song,i)=>renderEditSong(song,i,section,songs.length)).join(''):'<p class="empty-message">Aquí todavía no hay canciones.</p>'}
+    </div>
+  </section>`;
+}
+function renderRehearsalQueue() {
+  return `<div class="library-toolbar">
+    <button class="button quiet" data-action="new-list">${icon('plus',15)} Nuevo</button>
+    <button class="button quiet" data-action="rename-list">${icon('edit',14)} Renombrar</button>
+    <button class="button quiet" data-action="export">${icon('download',15)} Exportar</button>
+    <button class="button quiet" data-action="import">${icon('upload',15)} Importar</button>
+    <button class="button danger-outline" data-action="delete-list" title="Eliminar el setlist actual">Eliminar lista</button>
+  </div>
+  <div class="songs-card">
+    <div class="songs-card-head"><h2 class="section-title">Editar repertorio</h2><span class="section-count">Guardado automático</span></div>
+    ${renderEditSection('songs','Set principal')}
+    ${renderEditSection('extras','Canciones adicionales')}
+    <p class="edit-help">Arrastra el ícono de puntos para cambiar el orden; también puedes usar las flechas. Edita una canción para pasarla entre secciones, cambiar su BPM, marcarla «Libre» o agregar notas.</p>
+  </div>`;
+}
+function render() {
+  normalizeCurrentSong();
+  const list = currentSetlist();
+  const queueScrollTop = document.querySelector('.queue-scroll')?.scrollTop ?? 0;
+  const editScrollTop = document.querySelector('.songs-panel')?.scrollTop ?? 0;
+  app.innerHTML = `
+    <header class="topbar">
+      <div class="brand"><div class="brand-icon">${icon('waveform',25)}</div><div><div class="brand-name">PULSO<span style="color:var(--lime)">.</span></div><div class="brand-subtitle">SETLIST + METRÓNOMO</div></div></div>
+      <div class="top-status" title="Los datos se guardan en este dispositivo"><span class="status-dot ${navigator.onLine?'':'offline'}"></span>${navigator.onLine?'Guardado local':'Modo sin conexión'}</div>
+    </header>
+    <div class="workspace-head">
+      <div class="setlist-title-block"><p class="overline">TU REPERTORIO</p>
+        <label class="setlist-selector"><select id="setlist-picker" aria-label="Seleccionar setlist">
+          ${state.setlists.map(item=>`<option value="${escapeHtml(item.id)}" ${item.id===list.id?'selected':''}>${escapeHtml(item.name)}</option>`).join('')}
+        </select></label>
+        <p class="setlist-subtitle">${list.songs.length} canciones · ${list.extras.length} adicionales · ${state.mode==='show'?'Modo presentación':'Modo edición'}</p>
+      </div>
+      <div class="mode-switch" role="group" aria-label="Modo de uso">
+        <button class="mode-button ${state.mode==='show'?'active':''}" data-action="mode" data-mode="show" aria-pressed="${state.mode==='show'}">${icon('headphones',15)} Show</button>
+        <button class="mode-button ${state.mode==='rehearsal'?'active':''}" data-action="mode" data-mode="rehearsal" aria-pressed="${state.mode==='rehearsal'}">${icon('sliders',15)} Ensayo</button>
+      </div>
+    </div>
+    <main class="main-layout mode-${state.mode}">
+      <section class="player-panel" aria-label="Metrónomo">${renderPlayer()}</section>
+      <section class="songs-panel" aria-label="Lista de canciones">${state.mode==='show'?renderShowQueue():renderRehearsalQueue()}</section>
+    </main>
+    <footer class="app-footer"><span>${state.mode==='show'?'Selecciona la siguiente canción manualmente. El clic se detiene al cambiar de tema.':'Los cambios se guardan automáticamente en este dispositivo.'}</span><span class="footer-right">${icon('check',11)} Sin cuenta · Funciona offline</span></footer>
+  `;
+  const scroll = document.querySelector('.queue-scroll');
+  if (scroll) scroll.scrollTop = queueScrollTop;
+  if (state.mode === 'rehearsal') document.querySelector('.songs-panel').scrollTop = editScrollTop;
+}
+
+function changeSong(songId) {
+  if (!allSongs().some(item => item.id === songId)) return;
+  if (state.activeSongId === songId) return;
+  metronome.stop();
+  state.activeSongId = songId;
+  persist(); render();
+}
+function moveActive(direction) {
+  const songs = allSongs();
+  const currentIndex = songs.findIndex(song => song.id === activeSong()?.id);
+  const newIndex = Math.max(0, Math.min(songs.length - 1, currentIndex + direction));
+  if (currentIndex === newIndex) return;
+  changeSong(songs[newIndex].id);
+}
+function adjustBpm(step) {
+  const song = activeSong();
+  if (!song || song.bpm === null) return;
+  const next = Math.max(MIN_BPM, Math.min(MAX_BPM, song.bpm + step));
+  if (next === song.bpm) return;
+  song.bpm = next;
+  persist();
+  if (metronome.playing) { void metronome.start(next); }
+  else render();
+}
+function cycleBars() {
+  state.beatsPerBar = ({3:4,4:6,6:3})[state.beatsPerBar];
+  persist();
+  if (metronome.playing) void metronome.start(activeSong().bpm);
+  else render();
+}
+function toggleWake() {
+  state.wakeEnabled = !state.wakeEnabled;
+  persist(); render();
+  if (state.wakeEnabled) void ensureWakeLock(); else void releaseWakeLock();
+}
+function changeMode(mode) {
+  if (!['show','rehearsal'].includes(mode) || state.mode === mode) return;
+  state.mode = mode;
+  persist(); render();
+  if (mode === 'show') void ensureWakeLock(); else void releaseWakeLock();
+}
+function switchSetlist(listId) {
+  if (!state.setlists.some(s => s.id === listId)) return;
+  metronome.stop();
+  state.currentSetlistId = listId;
+  state.activeSongId = allSongs()[0]?.id || null;
+  persist(); render();
+}
+function moveSong(id, section, direction) {
+  if (!['songs','extras'].includes(section)) return;
+  const songs = currentSetlist()[section];
+  const from = songs.findIndex(s => s.id === id);
+  const to = from + direction;
+  if (from < 0 || to < 0 || to >= songs.length) return;
+  const [song] = songs.splice(from,1);
+  songs.splice(to,0,song);
+  persist(); render();
+}
+function openSongDialog(songId = null, section = 'songs') {
+  const form = document.getElementById('song-form');
+  form.reset();
+  const song = allSongs().find(s => s.id === songId);
+  form.elements.id.value = song?.id || '';
+  form.elements.title.value = song?.title || '';
+  form.elements.artist.value = song?.artist || '';
+  form.elements.bpm.value = song?.bpm ?? 120;
+  form.elements.notes.value = song?.notes || '';
+  form.elements.section.value = song ? (currentSetlist().songs.some(s=>s.id===song.id)?'songs':'extras') : section;
+  document.getElementById('song-free').checked = song?.bpm === null;
+  updateBpmField();
+  document.getElementById('song-dialog-title').textContent = song?'Editar canción':'Nueva canción';
+  document.getElementById('delete-song').hidden = !song;
+  document.getElementById('song-dialog').showModal();
+  form.elements.title.focus();
+}
+function updateBpmField() {
+  const free = document.getElementById('song-free').checked;
+  const input = document.getElementById('song-bpm');
+  input.disabled = free;
+  input.required = !free;
+  if (!free && !input.value) input.value = '120';
+}
+function songFormSubmit(event) {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const title = form.elements.title.value.trim();
+  const artist = form.elements.artist.value.trim();
+  const free = document.getElementById('song-free').checked;
+  const bpm = free ? null : Number(form.elements.bpm.value);
+  const notes = form.elements.notes.value.trim();
+  const section = form.elements.section.value;
+  if (!title || !['songs','extras'].includes(section) || (!free && (!Number.isInteger(bpm) || bpm < MIN_BPM || bpm > MAX_BPM))) {
+    notify('Revisa el título y el BPM (30–300).', true); return;
+  }
+  const list = currentSetlist();
+  const existingId = form.elements.id.value;
+  const existing = allSongs().find(song=>song.id===existingId);
+  if (!existing && list[section].length >= MAX_SONGS) { notify('Límite de 200 canciones por sección.', true); return; }
+  let song;
+  if (existing) {
+    song = existing;
+    const oldSection = list.songs.includes(existing) ? 'songs' : 'extras';
+    if (oldSection !== section) {
+      if (list[section].length >= MAX_SONGS) { notify('La sección de destino está llena.', true); return; }
+      list[oldSection].splice(list[oldSection].indexOf(song),1);
+      list[section].push(song);
+    }
+    Object.assign(song,{title,artist,bpm,notes});
+  } else {
+    song = {id:id(),title,artist,bpm,notes};
+    list[section].push(song);
+    if (!state.activeSongId) state.activeSongId = song.id;
+  }
+  document.getElementById('song-dialog').close();
+  persist();
+  if (metronome.playing && state.activeSongId === song.id) {
+    if (song.bpm === null) metronome.stop();
+    else { void metronome.start(song.bpm); }
+  }
+  render(); notify(existing?'Canción actualizada':'Canción agregada');
+}
+function deleteSong() {
+  const songId = document.getElementById('song-id').value;
+  const song = allSongs().find(s=>s.id===songId);
+  if (!song || !window.confirm(`¿Eliminar «${song.title}» del setlist?`)) return;
+  const list = currentSetlist();
+  for (const section of ['songs','extras']) list[section] = list[section].filter(s=>s.id!==songId);
+  if (state.activeSongId === songId) { metronome.stop(); normalizeCurrentSong(); }
+  document.getElementById('song-dialog').close();
+  persist(); render(); notify('Canción eliminada');
+}
+function openSetlistDialog(operation) {
+  const form = document.getElementById('setlist-form');
+  form.reset();
+  document.getElementById('setlist-operation').value = operation;
+  document.getElementById('setlist-dialog-title').textContent = operation==='rename'?'Renombrar setlist':'Nuevo setlist';
+  document.getElementById('setlist-submit').textContent = operation==='rename'?'Guardar nombre':'Crear setlist';
+  document.getElementById('copy-list-label').hidden = operation === 'rename';
+  document.getElementById('copy-current').checked = true;
+  form.elements.name.value = operation==='rename' ? currentSetlist().name : '';
+  document.getElementById('setlist-dialog').showModal();
+  form.elements.name.focus();
+}
+function setlistFormSubmit(event) {
+  event.preventDefault();
+  const name = event.currentTarget.elements.name.value.trim();
+  if (!name) { notify('Escribe un nombre para el setlist.', true); return; }
+  const operation = document.getElementById('setlist-operation').value;
+  if (operation === 'rename') {
+    currentSetlist().name = name;
+    notify('Nombre guardado');
+  } else {
+    const existing = currentSetlist();
+    const copy = document.getElementById('copy-current').checked;
+    const newList = {id:id(),name, updatedAt:new Date().toISOString(),
+      songs:copy?existing.songs.map(song=>({...song,id:id()})):[],
+      extras:copy?existing.extras.map(song=>({...song,id:id()})):[]};
+    state.setlists.push(newList);
+    metronome.stop();
+    state.currentSetlistId = newList.id;
+    state.activeSongId = newList.songs[0]?.id ?? newList.extras[0]?.id ?? null;
+    notify('Setlist creado');
+  }
+  document.getElementById('setlist-dialog').close();
+  persist(); render();
+}
+function deleteSetlist() {
+  if (state.setlists.length <= 1) { notify('Debe existir al menos un setlist. Puedes editarlo o crear otro.', true); return; }
+  if (!window.confirm(`¿Eliminar el setlist «${currentSetlist().name}»? Esta acción no se puede deshacer.`)) return;
+  metronome.stop();
+  state.setlists = state.setlists.filter(list=>list.id!==state.currentSetlistId);
+  state.currentSetlistId = state.setlists[0].id;
+  state.activeSongId = allSongs()[0]?.id ?? null;
+  persist(); render(); notify('Setlist eliminado');
+}
+function toExportObject(list) {
+  return {format:'pulso-setlist',version:1,exportedAt:new Date().toISOString(), setlist:{
+    name:list.name,
+    songs:list.songs.map(({title,artist,bpm,notes})=>({title,artist,bpm,notes})),
+    extras:list.extras.map(({title,artist,bpm,notes})=>({title,artist,bpm,notes}))
+  }};
+}
+function exportSetlist() {
+  const list = currentSetlist();
+  const json = JSON.stringify(toExportObject(list),null,2);
+  const blob = new Blob([json],{type:'application/json;charset=utf-8'});
+  const url = URL.createObjectURL(blob);
+  const filename = `pulso-${list.name.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g,'').replace(/[^a-z0-9]+/g,'-').replace(/^-|-$/g,'').slice(0,65)||'setlist'}.json`;
+  const link = document.createElement('a');
+  link.href=url; link.download=filename;
+  document.body.appendChild(link); link.click(); link.remove();
+  window.setTimeout(()=>URL.revokeObjectURL(url),1500);
+  notify('Setlist exportado como archivo JSON');
+}
+function cleanImportedSong(raw) {
+  if (!raw || typeof raw !== 'object' || typeof raw.title !== 'string' || !raw.title.trim()) throw new Error('Canción sin título');
+  const bpm = raw.bpm === null ? null : Number(raw.bpm);
+  if (bpm !== null && (!Number.isInteger(bpm) || bpm < MIN_BPM || bpm > MAX_BPM)) throw new Error(`BPM inválido en «${raw.title.slice(0,40)}»`);
+  return {id:id(),title:raw.title.trim().slice(0,100),artist: String(raw.artist ?? '').slice(0,100),bpm, notes:String(raw.notes ?? '').slice(0,600)};
+}
+function parseImportedSetlist(json) {
+  if (!json || json.format !== 'pulso-setlist' || json.version !== 1 || !json.setlist) throw new Error('Archivo no compatible con PULSO v1');
+  const source = json.setlist;
+  if (typeof source.name !== 'string' || !source.name.trim() || !Array.isArray(source.songs) || !Array.isArray(source.extras)) throw new Error('Estructura del setlist inválida');
+  if (source.songs.length > MAX_SONGS || source.extras.length > MAX_SONGS) throw new Error('Demasiadas canciones');
+  return {id:id(),name:source.name.trim().slice(0,70), updatedAt:new Date().toISOString(), songs:source.songs.map(cleanImportedSong), extras:source.extras.map(cleanImportedSong)};
+}
+async function importSetlist(event) {
+  const file = event.target.files?.[0];
+  event.target.value='';
+  if (!file) return;
+  if (file.size > 1024*1024) { notify('Archivo demasiado grande (máximo 1 MB).',true); return; }
+  try {
+    const list = parseImportedSetlist(JSON.parse(await file.text()));
+    metronome.stop();
+    state.setlists.push(list); // Always import as a NEW setlist; never overwrite.
+    state.currentSetlistId = list.id;
+    state.activeSongId = list.songs[0]?.id ?? list.extras[0]?.id ?? null;
+    persist(); render(); notify(`Importado: ${list.name}`);
+  } catch(error) { console.error(error); notify(error.message || 'No se pudo importar el archivo.',true); }
+}
+
+function onClick(event) {
+  const button = event.target.closest('[data-action]');
+  if (!button || button.disabled) return;
+  const {action, id:songId, mode, section} = button.dataset;
+  switch(action) {
+    case 'mode': changeMode(mode); break;
+    case 'toggle-play': {
+      if (metronome.playing) { metronome.stop(); render(); }
+      else { const song=activeSong(); if (song?.bpm !== null && song) void metronome.start(song.bpm); }
+      break;
+    }
+    case 'prev': moveActive(-1); break;
+    case 'next': moveActive(1); break;
+    case 'select-song': changeSong(songId); document.querySelector('.player-panel')?.scrollIntoView({block:'start',behavior:'smooth'}); break;
+    case 'adjust-bpm': adjustBpm(Number(button.dataset.step)); break;
+    case 'cycle-bars': cycleBars(); break;
+    case 'toggle-wake': toggleWake(); break;
+    case 'new-song': openSongDialog(null,section); break;
+    case 'edit-song': openSongDialog(songId); break;
+    case 'move': moveSong(songId,section,Number(button.dataset.direction)); break;
+    case 'new-list': openSetlistDialog('new'); break;
+    case 'rename-list': openSetlistDialog('rename'); break;
+    case 'delete-list': deleteSetlist(); break;
+    case 'export': exportSetlist(); break;
+    case 'import': document.getElementById('import-file').click(); break;
+    default: break;
+  }
+}
+app.addEventListener('click',onClick);
+app.addEventListener('change', event => {
+  if (event.target.id==='setlist-picker') switchSetlist(event.target.value);
+  if (event.target.dataset.input==='volume') {
+    state.volume=Number(event.target.value)/100; metronome.setVolume(state.volume); persist();
+  }
+});
+app.addEventListener('input', event => {
+  if (event.target.dataset.input==='volume') {
+    const value = Math.max(0,Math.min(100,Number(event.target.value)));
+    state.volume=value/100; metronome.setVolume(state.volume);
+    const number=document.getElementById('volume-number'); if(number) number.textContent=`${value}%`;
+  }
+});
+document.querySelectorAll('[data-close]').forEach(button=>button.addEventListener('click',()=>document.getElementById(button.dataset.close).close()));
+document.getElementById('song-form').addEventListener('submit',songFormSubmit);
+document.getElementById('setlist-form').addEventListener('submit',setlistFormSubmit);
+document.getElementById('delete-song').addEventListener('click',deleteSong);
+document.getElementById('song-free').addEventListener('change',updateBpmField);
+document.getElementById('import-file').addEventListener('change',importSetlist);
+
+// Pointer-based, touch-friendly drag-and-drop. Arrow buttons remain accessible fallbacks.
+app.addEventListener('pointerdown', event => {
+  if (state.mode !== 'rehearsal' || event.button !== 0) return;
+  const grip = event.target.closest('[data-drag-handle]');
+  if (!grip) return;
+  const row = grip.closest('[data-edit-row]');
+  const listEl = row?.closest('[data-list-section]');
+  if (!row || !listEl) return;
+  const rows = [...listEl.querySelectorAll('[data-edit-row]')];
+  drag = {id:row.dataset.editRow,section:listEl.dataset.listSection,startIndex:rows.indexOf(row),targetIndex:rows.indexOf(row),row,grip,listEl,startY:event.clientY,started:false,pointerId:event.pointerId};
+  try {grip.setPointerCapture(event.pointerId);} catch {}
+});
+app.addEventListener('pointermove',event=>{
+  if (!drag || event.pointerId !== drag.pointerId) return;
+  if (!drag.started && Math.abs(event.clientY-drag.startY)<7) return;
+  drag.started=true;
+  drag.row.classList.add('is-dragging');
+  const shift = Math.max(-85,Math.min(85,event.clientY-drag.startY));
+  drag.row.style.transform=`translateY(${shift}px)`;
+  const rows=[...drag.listEl.querySelectorAll('[data-edit-row]')];
+  rows.forEach(row=>row.classList.remove('drop-target'));
+  let target=rows.length-1;
+  for(let i=0;i<rows.length;i++){
+    const rect=rows[i].getBoundingClientRect();
+    if(event.clientY < rect.top+rect.height/2){target=i;break;}
+  }
+  drag.targetIndex=target;
+  if(rows[target] && rows[target]!==drag.row) rows[target].classList.add('drop-target');
+  if(event.clientY<65) window.scrollBy(0,-12);
+  else if(event.clientY>window.innerHeight-65) window.scrollBy(0,12);
+});
+function finishDrag(event) {
+  if (!drag || (event?.pointerId !== undefined && event.pointerId!==drag.pointerId)) return;
+  const d=drag; drag=null;
+  d.row.classList.remove('is-dragging'); d.row.style.transform='';
+  d.listEl.querySelectorAll('[data-edit-row]').forEach(row=>row.classList.remove('drop-target'));
+  try {d.grip.releasePointerCapture(d.pointerId);} catch {}
+  if (d.started && d.startIndex !== d.targetIndex) {
+    const songs=currentSetlist()[d.section];
+    const [song]=songs.splice(d.startIndex,1);
+    songs.splice(d.targetIndex,0,song);
+    persist(); render(); notify('Orden actualizado');
+  }
+}
+app.addEventListener('pointerup',finishDrag);
+app.addEventListener('pointercancel',finishDrag);
+window.addEventListener('pointerup',finishDrag);
+window.addEventListener('pointercancel',finishDrag);
+
+window.addEventListener('online',render);
+window.addEventListener('offline',render);
+document.addEventListener('visibilitychange',()=>{
+  if (document.visibilityState==='hidden') {
+    // A browser tab may suspend audio in the background: stop rather than pretend it is still in sync.
+    if(metronome.playing) { metronome.stop(); render(); }
+    void releaseWakeLock();
+  } else if (state.mode==='show') { void ensureWakeLock(); }
+});
+document.addEventListener('keydown',event=>{
+  if (document.querySelector('dialog[open]') || /^(INPUT|TEXTAREA|SELECT)$/.test(event.target.tagName) || event.target.isContentEditable) return;
+  if (event.code==='Space') {
+    event.preventDefault();
+    if (metronome.playing) {metronome.stop();render();}
+    else if(activeSong() && activeSong().bpm!==null) void metronome.start(activeSong().bpm);
+  }
+});
+render();
+if (state.mode==='show') void ensureWakeLock();
+if ('serviceWorker' in navigator && (location.protocol==='https:' || location.hostname==='localhost' || location.hostname==='127.0.0.1')) {
+  window.addEventListener('load',()=>{
+    navigator.serviceWorker.register('./sw.js').catch(error=>console.warn('PWA offline no disponible:',error));
+  });
+}

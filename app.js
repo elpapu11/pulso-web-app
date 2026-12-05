@@ -130,7 +130,43 @@ class AudioMetronome {
     this.context = null; this.master = null; this.playing = false;
     this.interval = null; this.visualTimers = []; this.token = 0;
     this.beat = 0; this.nextTime = 0; this.bpm = 120; this.beats = 4;
+    // iOS/Safari tears down the audio unit when the tab goes to the background:
+    // the context can report "running" again yet stay silent with a frozen clock.
+    this.needsRebuild = false; this.lastClock = -1; this.stalledTicks = 0;
   }
+  // Synchronous on purpose: it must run before the first await of a click handler
+  // so that resume() still counts as happening inside the user gesture.
+  buildContext() {
+    const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+    if (!AudioContextClass) throw new Error('Audio no disponible');
+    const old = this.context;
+    this.context = null; this.master = null;
+    if (old) { try { old.close(); } catch {} } // Fire and forget: awaiting would break the gesture.
+    const context = new AudioContextClass();
+    const master = context.createGain();
+    master.gain.setValueAtTime(0, context.currentTime);
+    master.connect(context.destination);
+    context.addEventListener('statechange', () => {
+      if (this.context !== context) return; // Stale context being disposed of.
+      if (context.state === 'running') return;
+      // Interrupted by a call, another app or the browser: never keep showing Pause.
+      this.needsRebuild = true;
+      if (this.playing) {
+        this.stop();
+        notify('El audio se interrumpió. Pulsa Play de nuevo.', true);
+        render();
+      }
+    });
+    this.context = context; this.master = master;
+    this.needsRebuild = false;
+    return context;
+  }
+  async resumeContext() {
+    if (!this.context) return false;
+    try { await this.context.resume(); } catch {}
+    return !!this.context && this.context.state === 'running';
+  }
+  markInterrupted() { this.needsRebuild = true; }
   async start(bpm) {
     if (bpm === null || !Number.isFinite(bpm)) return;
     this.stop();
@@ -140,21 +176,24 @@ class AudioMetronome {
       if (navigator.audioSession) {
         navigator.audioSession.type = 'playback';
       }
-      const AudioContextClass = window.AudioContext || window.webkitAudioContext;
-      if (!AudioContextClass) throw new Error('Audio no disponible');
-      if (!this.context) {
-        this.context = new AudioContextClass();
-        this.master = this.context.createGain();
-        this.master.connect(this.context.destination);
-      }
-      await this.context.resume(); // Must happen in response to a user gesture on iOS/Safari.
+      if (this.needsRebuild || !this.context || this.context.state === 'closed') this.buildContext();
+      let running = await this.resumeContext();
       if (token !== this.token) return;
+      if (!running) {
+        // An interrupted context stays unresumable on iOS; a fresh one is the only way back.
+        this.buildContext();
+        running = await this.resumeContext();
+        if (token !== this.token) return;
+      }
+      if (!running) throw new Error('El audio quedó suspendido');
       this.master.gain.cancelScheduledValues(this.context.currentTime);
       this.master.gain.setValueAtTime(state.volume, this.context.currentTime);
       this.bpm = bpm;
       this.beats = state.beatsPerBar;
       this.playing = true;
       this.beat = 0;
+      this.lastClock = -1;
+      this.stalledTicks = 0;
       this.nextTime = this.context.currentTime + .055;
       this.schedule();
       this.interval = window.setInterval(() => this.schedule(), 25);
@@ -162,6 +201,7 @@ class AudioMetronome {
       void ensureWakeLock();
     } catch (error) {
       console.error('Audio:', error);
+      this.needsRebuild = true;
       this.stop();
       notify('No se pudo iniciar el audio. Pulsa Play nuevamente.', true);
       render();
@@ -169,7 +209,23 @@ class AudioMetronome {
   }
   schedule() {
     if (!this.playing || !this.context) return;
-    const horizon = this.context.currentTime + .14;
+    const now = this.context.currentTime;
+    // Watchdog: a context whose clock stops advancing produces no sound, so bail
+    // out instead of leaving the transport frozen on Pause.
+    if (now <= this.lastClock) {
+      this.stalledTicks += 1;
+      if (this.stalledTicks > 16) { // ~400 ms without progress.
+        this.needsRebuild = true;
+        this.stop();
+        notify('El audio se interrumpió. Pulsa Play de nuevo.', true);
+        render();
+        return;
+      }
+    } else {
+      this.stalledTicks = 0;
+      this.lastClock = now;
+    }
+    const horizon = now + .14;
     while (this.nextTime < horizon) {
       const time = this.nextTime;
       this.scheduleClick(this.beat, time);
@@ -200,17 +256,19 @@ class AudioMetronome {
     if (this.visualTimers.length > 32) this.visualTimers.splice(0, this.visualTimers.length - 16);
   }
   setVolume(value) {
-    if (!this.master || !this.context) return;
+    if (!this.master || !this.context || !this.playing) return;
     this.master.gain.setTargetAtTime(value, this.context.currentTime, .012);
   }
   stop() {
     this.token += 1;
     this.playing = false;
+    this.lastClock = -1;
+    this.stalledTicks = 0;
     if (this.interval) window.clearInterval(this.interval);
     this.interval = null;
     for (const timer of this.visualTimers) window.clearTimeout(timer);
     this.visualTimers = [];
-    if (this.master && this.context) {
+    if (this.master && this.context && this.context.state !== 'closed') {
       const now = this.context.currentTime;
       this.master.gain.cancelScheduledValues(now);
       this.master.gain.setValueAtTime(0, now);
@@ -692,13 +750,19 @@ window.addEventListener('pointercancel',finishDrag);
 
 window.addEventListener('online',render);
 window.addEventListener('offline',render);
+function suspendForBackground() {
+  // A browser tab may suspend audio in the background: stop rather than pretend it is still in sync.
+  // iOS also tears down the audio unit, so the context has to be rebuilt on the next Play.
+  metronome.markInterrupted();
+  if (metronome.playing) { metronome.stop(); render(); }
+  void releaseWakeLock();
+}
 document.addEventListener('visibilitychange',()=>{
-  if (document.visibilityState==='hidden') {
-    // A browser tab may suspend audio in the background: stop rather than pretend it is still in sync.
-    if(metronome.playing) { metronome.stop(); render(); }
-    void releaseWakeLock();
-  } else if (state.mode==='show') { void ensureWakeLock(); }
+  if (document.visibilityState==='hidden') suspendForBackground();
+  else if (state.mode==='show') { void ensureWakeLock(); }
 });
+window.addEventListener('pagehide',suspendForBackground);
+window.addEventListener('freeze',suspendForBackground);
 document.addEventListener('keydown',event=>{
   if (document.querySelector('dialog[open]') || /^(INPUT|TEXTAREA|SELECT)$/.test(event.target.tagName) || event.target.isContentEditable) return;
   if (event.code==='Space') {

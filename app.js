@@ -4,6 +4,30 @@ const MIN_BPM = 30;
 const MAX_BPM = 300;
 const MAX_SONGS = 200;
 const BPM_STEPS = [-5, -1, 1, 5];
+// The slider runs past 100 %: up to 100 % the output stays clean and 100 % lands at
+// full scale, and the last stretch drives the soft limiter, trading a little
+// saturation for the extra loudness in-ear monitors need.
+const VOLUME_MAX = 1.5;
+const BOOST_GAIN = 2.4;
+const ACCENT_LEVEL = 1;
+const BEAT_LEVEL = .72;
+// Click voices, all synthesised: the app ships no audio files so it stays offline-first.
+const CLICK_SOUNDS = [
+  {id:'beep',    name:'Clásico',  hint:'Seno limpio'},
+  {id:'digital', name:'Digital',  hint:'Cuadrada cortante'},
+  {id:'wood',    name:'Madera',   hint:'Bloque de madera'},
+  {id:'stick',   name:'Baqueta',  hint:'Seco y corto'},
+  {id:'cowbell', name:'Cencerro', hint:'El más penetrante'}
+];
+// Per-voice peak trim, measured by rendering each voice in an OfflineAudioContext, so
+// that level 1 peaks just under full scale on every sound and the volume slider means
+// the same thing whichever click is selected. Re-measure if a voice is retuned.
+const CLICK_TRIM = {beep: .96, digital: .83, wood: 1.101, stick: 1.171, cowbell: .854};
+function volumeToGain(volume) {
+  const value = Math.max(0, Math.min(VOLUME_MAX, Number(volume) || 0));
+  if (value <= 1) return Math.pow(value, 1.5); // Perceptual taper over the clean range.
+  return 1 + (value - 1) * (BOOST_GAIN - 1) / (VOLUME_MAX - 1);
+}
 
 const PATHS = {
   waveform: '<path d="M2 12h2m3-4v8m4-12v16m4-12v8m4-5v2m3-5v8"/>',
@@ -67,7 +91,7 @@ function initialSetlist() {
 function defaultState() {
   const setlist = initialSetlist();
   return {
-    version: 1, mode: 'show', volume: .57, beatsPerBar: 4, wakeEnabled: true,
+    version: 1, mode: 'show', volume: .8, beatsPerBar: 4, wakeEnabled: true, clickSound: 'beep',
     currentSetlistId: setlist.id, activeSongId: setlist.songs[0].id,
     setlists: [setlist]
   };
@@ -80,9 +104,10 @@ function loadState() {
     return {
       ...data,
       mode: data.mode === 'rehearsal' ? 'rehearsal' : 'show',
-      volume: Math.max(0, Math.min(1, Number(data.volume) || 0)),
+      volume: Math.max(0, Math.min(VOLUME_MAX, Number(data.volume) || 0)),
       beatsPerBar: [3,4,6].includes(data.beatsPerBar) ? data.beatsPerBar : 4,
-      wakeEnabled: data.wakeEnabled !== false
+      wakeEnabled: data.wakeEnabled !== false,
+      clickSound: CLICK_SOUNDS.some(sound => sound.id === data.clickSound) ? data.clickSound : 'beep'
     };
   } catch { return defaultState(); }
 }
@@ -142,6 +167,142 @@ function claimPlaybackSession() {
 }
 claimPlaybackSession(); // Declare intent before the first AudioContext is created.
 
+// ---- Click synthesis -----------------------------------------------------
+const noiseCache = new WeakMap();
+function noiseBuffer(context) {
+  let buffer = noiseCache.get(context);
+  if (buffer) return buffer;
+  const length = Math.ceil(context.sampleRate * .25);
+  buffer = context.createBuffer(1, length, context.sampleRate);
+  const data = buffer.getChannelData(0);
+  // Deterministic noise (xorshift): every device and every run gets the exact same
+  // burst, so the measured peak levels the gain staging relies on stay valid.
+  let seed = 0x6d2b79f5;
+  for (let i = 0; i < length; i++) {
+    seed ^= seed << 13; seed ^= seed >>> 17; seed ^= seed << 5;
+    data[i] = (seed >>> 0) / 2147483648 - 1;
+  }
+  noiseCache.set(context, buffer);
+  return buffer;
+}
+// Percussive shape: near-instant attack, exponential tail. An exponential ramp can
+// never reach zero, hence the tiny floor values.
+function percEnvelope(param, when, peak, decay) {
+  param.setValueAtTime(.0001, when);
+  param.exponentialRampToValueAtTime(Math.max(.0002, peak), when + .0015);
+  param.exponentialRampToValueAtTime(.0001, when + decay);
+}
+function autoRelease(source, nodes) {
+  source.onended = () => { for (const node of nodes) { try { node.disconnect(); } catch {} } };
+}
+function toneLayer(context, out, when, {type, from, to = 0, glide = .01, peak, decay, cutoff = 0}) {
+  const osc = context.createOscillator();
+  const env = context.createGain();
+  const nodes = [osc, env];
+  osc.type = type;
+  osc.frequency.setValueAtTime(from, when);
+  if (to && to !== from) osc.frequency.exponentialRampToValueAtTime(to, when + glide);
+  percEnvelope(env.gain, when, peak, decay);
+  if (cutoff) {
+    const filter = context.createBiquadFilter();
+    filter.type = 'lowpass';
+    filter.frequency.setValueAtTime(cutoff, when);
+    osc.connect(filter); filter.connect(env);
+    nodes.push(filter);
+  } else {
+    osc.connect(env);
+  }
+  env.connect(out);
+  osc.start(when);
+  osc.stop(when + decay + .02);
+  autoRelease(osc, nodes);
+}
+function noiseLayer(context, out, when, {frequency, q, peak, decay, type = 'bandpass'}) {
+  const source = context.createBufferSource();
+  source.buffer = noiseBuffer(context);
+  const filter = context.createBiquadFilter();
+  filter.type = type;
+  filter.frequency.setValueAtTime(frequency, when);
+  filter.Q.setValueAtTime(q, when);
+  const env = context.createGain();
+  percEnvelope(env.gain, when, peak, decay);
+  source.connect(filter); filter.connect(env); env.connect(out);
+  source.start(when);
+  source.stop(when + decay + .02);
+  autoRelease(source, [source, filter, env]);
+}
+const CLICK_VOICES = {
+  beep(context, out, when, accent, level) {
+    toneLayer(context, out, when, {
+      type: 'sine', from: accent ? 1760 : 1120, peak: level, decay: accent ? .055 : .045
+    });
+  },
+  digital(context, out, when, accent, level) {
+    // Lowpassed so the square reads as "cutting" rather than brittle.
+    toneLayer(context, out, when, {
+      type: 'square', from: accent ? 1560 : 1040, peak: level,
+      decay: accent ? .042 : .034, cutoff: accent ? 7600 : 5600
+    });
+  },
+  wood(context, out, when, accent, level) {
+    const base = accent ? 1300 : 900;
+    toneLayer(context, out, when, {
+      type: 'triangle', from: base * 2.1, to: base, glide: .013,
+      peak: level, decay: accent ? .052 : .044
+    });
+    noiseLayer(context, out, when, {frequency: base * 2.6, q: 1.8, peak: level * .45, decay: .017});
+  },
+  stick(context, out, when, accent, level) {
+    noiseLayer(context, out, when, {
+      frequency: accent ? 3500 : 2500, q: .9, peak: level, decay: accent ? .038 : .03
+    });
+    // A touch of tone gives the noise burst a definite pitch, like real claves.
+    toneLayer(context, out, when, {
+      type: 'triangle', from: accent ? 2600 : 1900, peak: level * .6, decay: .022
+    });
+  },
+  cowbell(context, out, when, accent, level) {
+    // The classic 808 recipe: two detuned squares through a narrow band-pass.
+    const root = accent ? 920 : 800;
+    const band = context.createBiquadFilter();
+    band.type = 'bandpass';
+    band.frequency.setValueAtTime(root * 1.9, when);
+    band.Q.setValueAtTime(2.4, when);
+    const env = context.createGain();
+    percEnvelope(env.gain, when, level, accent ? .14 : .1);
+    band.connect(env); env.connect(out);
+    const nodes = [band, env];
+    let last = null;
+    for (const ratio of [1, 1.4815]) {
+      const osc = context.createOscillator();
+      osc.type = 'square';
+      osc.frequency.setValueAtTime(root * ratio, when);
+      osc.connect(band);
+      osc.start(when);
+      osc.stop(when + .24);
+      nodes.push(osc);
+      last = osc;
+    }
+    autoRelease(last, nodes);
+  }
+};
+// Soft limiter: linear below the knee, tanh-shaped above it, so pushing the volume
+// past full scale saturates gracefully instead of clipping hard at the output.
+function softLimitCurve() {
+  const samples = 4096;
+  const curve = new Float32Array(samples);
+  const knee = .7;
+  for (let i = 0; i < samples; i++) {
+    const x = (i / (samples - 1)) * 2 - 1;
+    const magnitude = Math.abs(x);
+    const shaped = magnitude <= knee
+      ? magnitude
+      : knee + (1 - knee) * Math.tanh((magnitude - knee) / (1 - knee));
+    curve[i] = Math.sign(x) * shaped;
+  }
+  return curve;
+}
+
 class AudioMetronome {
   constructor() {
     this.context = null; this.master = null; this.playing = false;
@@ -163,7 +324,11 @@ class AudioMetronome {
     const context = new AudioContextClass();
     const master = context.createGain();
     master.gain.setValueAtTime(0, context.currentTime);
-    this.routeOutput(context, master);
+    const limiter = context.createWaveShaper();
+    limiter.curve = softLimitCurve();
+    limiter.oversample = '4x'; // Keeps saturation from aliasing into audible grit.
+    master.connect(limiter);
+    this.routeOutput(context, limiter);
     context.addEventListener('statechange', () => {
       if (this.context !== context) return; // Stale context being disposed of.
       if (context.state === 'running') return;
@@ -181,24 +346,24 @@ class AudioMetronome {
   }
   // Legacy-iOS silent-switch workaround: send the output to a MediaStream played by
   // an <audio> element, which iOS treats as media playback rather than ambient sound.
-  routeOutput(context, master) {
+  routeOutput(context, tail) {
     if (!NEEDS_MEDIA_ROUTE || typeof context.createMediaStreamDestination !== 'function') {
-      master.connect(context.destination);
+      tail.connect(context.destination);
       return;
     }
     try {
       const sink = context.createMediaStreamDestination();
-      master.connect(sink);
+      tail.connect(sink);
       const element = this.mediaSink || (this.mediaSink = new Audio());
       element.setAttribute('playsinline', '');
       element.srcObject = sink.stream;
       Promise.resolve(element.play()).catch(() => {
         // Better audible-but-mutable than no sound at all: go straight to the speakers.
-        try { master.disconnect(sink); } catch {}
-        master.connect(context.destination);
+        try { tail.disconnect(sink); } catch {}
+        tail.connect(context.destination);
       });
     } catch {
-      master.connect(context.destination);
+      tail.connect(context.destination);
     }
   }
   async resumeContext() {
@@ -207,6 +372,24 @@ class AudioMetronome {
     return !!this.context && this.context.state === 'running';
   }
   markInterrupted() { this.needsRebuild = true; }
+  // Single click on demand, so picking a sound or a level can be judged by ear.
+  async preview() {
+    if (this.playing) return; // Already audible.
+    try {
+      claimPlaybackSession();
+      if (this.needsRebuild || !this.context || this.context.state === 'closed') this.buildContext();
+      let running = await this.resumeContext();
+      if (!running) { this.buildContext(); running = await this.resumeContext(); }
+      if (!running || this.playing) return;
+      const now = this.context.currentTime;
+      this.master.gain.cancelScheduledValues(now);
+      this.master.gain.setValueAtTime(volumeToGain(state.volume), now);
+      renderClick(this.context, this.master, now + .03, true, state.clickSound);
+      this.master.gain.setValueAtTime(0, now + .5); // Mute the bus again afterwards.
+    } catch (error) {
+      console.error('Audio:', error);
+    }
+  }
   async start(bpm) {
     if (bpm === null || !Number.isFinite(bpm)) return;
     this.stop();
@@ -224,7 +407,7 @@ class AudioMetronome {
       }
       if (!running) throw new Error('El audio quedó suspendido');
       this.master.gain.cancelScheduledValues(this.context.currentTime);
-      this.master.gain.setValueAtTime(state.volume, this.context.currentTime);
+      this.master.gain.setValueAtTime(volumeToGain(state.volume), this.context.currentTime);
       this.bpm = bpm;
       this.beats = state.beatsPerBar;
       this.playing = true;
@@ -272,18 +455,7 @@ class AudioMetronome {
   }
   scheduleClick(beat, when) {
     const accent = beat === 0;
-    const oscillator = this.context.createOscillator();
-    const envelope = this.context.createGain();
-    oscillator.type = 'sine';
-    oscillator.frequency.setValueAtTime(accent ? 1700 : 1080, when);
-    envelope.gain.setValueAtTime(.0001, when);
-    envelope.gain.exponentialRampToValueAtTime(accent ? .68 : .36, when + .002);
-    envelope.gain.exponentialRampToValueAtTime(.0001, when + .046);
-    oscillator.connect(envelope);
-    envelope.connect(this.master);
-    oscillator.start(when);
-    oscillator.stop(when + .05);
-    oscillator.onended = () => { oscillator.disconnect(); envelope.disconnect(); };
+    renderClick(this.context, this.master, when, accent, state.clickSound);
     const token = this.token;
     const delay = Math.max(0, (when - this.context.currentTime) * 1000);
     const timer = window.setTimeout(() => {
@@ -294,7 +466,7 @@ class AudioMetronome {
   }
   setVolume(value) {
     if (!this.master || !this.context || !this.playing) return;
-    this.master.gain.setTargetAtTime(value, this.context.currentTime, .012);
+    this.master.gain.setTargetAtTime(volumeToGain(value), this.context.currentTime, .012);
   }
   stop() {
     this.token += 1;
@@ -312,6 +484,11 @@ class AudioMetronome {
     }
     updateBeatDot(-1);
   }
+}
+function renderClick(context, out, when, accent, soundId) {
+  const voice = CLICK_VOICES[soundId] || CLICK_VOICES.beep;
+  const trim = CLICK_TRIM[soundId] ?? 1;
+  voice(context, out, when, accent, (accent ? ACCENT_LEVEL : BEAT_LEVEL) * trim);
 }
 const metronome = new AudioMetronome();
 function updateBeatDot(activeBeat) {
@@ -353,6 +530,7 @@ async function releaseWakeLock() {
   if (old) { try { await old.release(); } catch {} }
 }
 
+function volumePercent() { return Math.round(Math.min(VOLUME_MAX, state.volume) * 100); }
 function renderPlayer() {
   const song = activeSong();
   if (!song) {
@@ -386,8 +564,9 @@ function renderPlayer() {
       </div>
       <div class="player-divider"></div>
       <div class="player-settings">
-        <label class="volume-group" aria-label="Volumen del metrónomo">${icon('volume',18)}<input id="volume-slider" aria-label="Volumen" data-input="volume" type="range" min="0" max="100" value="${Math.round(state.volume*100)}"><span class="bars-label" id="volume-number">${Math.round(state.volume*100)}%</span></label>
+        <label class="volume-group" aria-label="Volumen del metrónomo">${icon('volume',18)}<input id="volume-slider" aria-label="Volumen" data-input="volume" type="range" min="0" max="${VOLUME_MAX*100}" value="${volumePercent()}"><span class="bars-label ${volumePercent()>100?'is-boost':''}" id="volume-number">${volumePercent()}%</span></label>
         <div class="bars-group"><span class="bars-label">Compás</span><button class="bars-button" data-action="cycle-bars" aria-label="Cambiar compás">${state.beatsPerBar===6?'6/8':`${state.beatsPerBar}/4`}</button></div>
+        <label class="bars-group sound-group"><span class="bars-label">Click</span><span class="sound-select">${icon('headphones',13)}<select id="click-sound" data-input="click-sound" aria-label="Sonido del click" title="${escapeHtml(CLICK_SOUNDS.find(sound=>sound.id===state.clickSound)?.hint||'')}">${CLICK_SOUNDS.map(sound=>`<option value="${sound.id}" title="${escapeHtml(sound.hint)}" ${state.clickSound===sound.id?'selected':''}>${escapeHtml(sound.name)}</option>`).join('')}</select></span></label>
       </div>
       <div class="wake-row">
         <span class="player-tip">${free?'Sin tempo fijo · reproduce a tu ritmo':'Clic continuo · primer tiempo acentuado'}</span>
@@ -507,6 +686,24 @@ function adjustBpm(step) {
   persist();
   if (metronome.playing) { void metronome.start(next); }
   else render();
+}
+function applyVolume(raw) {
+  const percent = Math.max(0, Math.min(VOLUME_MAX * 100, Number(raw) || 0));
+  const volume = percent / 100;
+  metronome.setVolume(volume);
+  const number = document.getElementById('volume-number');
+  if (number) {
+    number.textContent = `${Math.round(percent)}%`;
+    number.classList.toggle('is-boost', percent > 100); // Past full scale: saturating.
+  }
+  return volume;
+}
+function changeClickSound(soundId) {
+  if (!CLICK_SOUNDS.some(sound => sound.id === soundId) || soundId === state.clickSound) return;
+  state.clickSound = soundId;
+  persist();
+  if (metronome.playing) return; // The change is audible on the next beat.
+  void metronome.preview();
 }
 function cycleBars() {
   state.beatsPerBar = ({3:4,4:6,6:3})[state.beatsPerBar];
@@ -738,15 +935,13 @@ app.addEventListener('click',onClick);
 app.addEventListener('change', event => {
   if (event.target.id==='setlist-picker') switchSetlist(event.target.value);
   if (event.target.dataset.input==='volume') {
-    state.volume=Number(event.target.value)/100; metronome.setVolume(state.volume); persist();
+    state.volume=applyVolume(event.target.value); persist();
+    void metronome.preview(); // Let the new level be judged by ear right away.
   }
+  if (event.target.dataset.input==='click-sound') changeClickSound(event.target.value);
 });
 app.addEventListener('input', event => {
-  if (event.target.dataset.input==='volume') {
-    const value = Math.max(0,Math.min(100,Number(event.target.value)));
-    state.volume=value/100; metronome.setVolume(state.volume);
-    const number=document.getElementById('volume-number'); if(number) number.textContent=`${value}%`;
-  }
+  if (event.target.dataset.input==='volume') state.volume=applyVolume(event.target.value);
 });
 document.querySelectorAll('[data-close]').forEach(button=>button.addEventListener('click',()=>document.getElementById(button.dataset.close).close()));
 document.getElementById('song-form').addEventListener('submit',songFormSubmit);

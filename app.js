@@ -136,6 +136,10 @@ class AudioMetronome {
     this.stop();
     const token = this.token;
     try {
+      // Permitir reproducción con el iPhone en modo silencio
+      if (navigator.audioSession) {
+        navigator.audioSession.type = 'playback';
+      }
       const AudioContextClass = window.AudioContext || window.webkitAudioContext;
       if (!AudioContextClass) throw new Error('Audio no disponible');
       if (!this.context) {

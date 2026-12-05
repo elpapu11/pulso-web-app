@@ -91,7 +91,8 @@ const app = document.getElementById('app');
 const toastEl = document.getElementById('toast');
 let toastTimer = null;
 let wakeLock = null;
-let wakeErrorShown = false;
+let wakeFailures = 0;
+const WAKE_MAX_SILENT_TRIES = 3;
 let drag = null;
 function currentSetlist() {
   return state.setlists.find(item => item.id === state.currentSetlistId) || state.setlists[0];
@@ -125,6 +126,22 @@ function normalizeCurrentSong() {
   if (!allSongs().some(song => song.id === state.activeSongId)) state.activeSongId = allSongs()[0]?.id || null;
 }
 
+const IS_IOS = /iP(hone|od|ad)/.test(navigator.userAgent) ||
+  (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+// Safari 16.4+ exposes navigator.audioSession. Declaring the 'playback' type is what
+// makes Web Audio sound through the iPhone ring/silent switch: by default a page gets
+// an "ambient" session, which the hardware switch mutes.
+const HAS_AUDIO_SESSION = !!navigator.audioSession;
+// Older iOS has no such API. There, Web Audio is muted by the switch while <audio>
+// element playback is not, so the graph has to be piped through a media element.
+const NEEDS_MEDIA_ROUTE = IS_IOS && !HAS_AUDIO_SESSION;
+function claimPlaybackSession() {
+  if (!HAS_AUDIO_SESSION) return;
+  // Re-asserted before every start: an interruption can reset the session type.
+  try { navigator.audioSession.type = 'playback'; } catch {}
+}
+claimPlaybackSession(); // Declare intent before the first AudioContext is created.
+
 class AudioMetronome {
   constructor() {
     this.context = null; this.master = null; this.playing = false;
@@ -133,6 +150,7 @@ class AudioMetronome {
     // iOS/Safari tears down the audio unit when the tab goes to the background:
     // the context can report "running" again yet stay silent with a frozen clock.
     this.needsRebuild = false; this.lastClock = -1; this.stalledTicks = 0;
+    this.mediaSink = null;
   }
   // Synchronous on purpose: it must run before the first await of a click handler
   // so that resume() still counts as happening inside the user gesture.
@@ -145,7 +163,7 @@ class AudioMetronome {
     const context = new AudioContextClass();
     const master = context.createGain();
     master.gain.setValueAtTime(0, context.currentTime);
-    master.connect(context.destination);
+    this.routeOutput(context, master);
     context.addEventListener('statechange', () => {
       if (this.context !== context) return; // Stale context being disposed of.
       if (context.state === 'running') return;
@@ -161,6 +179,28 @@ class AudioMetronome {
     this.needsRebuild = false;
     return context;
   }
+  // Legacy-iOS silent-switch workaround: send the output to a MediaStream played by
+  // an <audio> element, which iOS treats as media playback rather than ambient sound.
+  routeOutput(context, master) {
+    if (!NEEDS_MEDIA_ROUTE || typeof context.createMediaStreamDestination !== 'function') {
+      master.connect(context.destination);
+      return;
+    }
+    try {
+      const sink = context.createMediaStreamDestination();
+      master.connect(sink);
+      const element = this.mediaSink || (this.mediaSink = new Audio());
+      element.setAttribute('playsinline', '');
+      element.srcObject = sink.stream;
+      Promise.resolve(element.play()).catch(() => {
+        // Better audible-but-mutable than no sound at all: go straight to the speakers.
+        try { master.disconnect(sink); } catch {}
+        master.connect(context.destination);
+      });
+    } catch {
+      master.connect(context.destination);
+    }
+  }
   async resumeContext() {
     if (!this.context) return false;
     try { await this.context.resume(); } catch {}
@@ -172,10 +212,7 @@ class AudioMetronome {
     this.stop();
     const token = this.token;
     try {
-      // Permitir reproducción con el iPhone en modo silencio
-      if (navigator.audioSession) {
-        navigator.audioSession.type = 'playback';
-      }
+      claimPlaybackSession(); // Permitir reproducción con el iPhone en modo silencio.
       if (this.needsRebuild || !this.context || this.context.state === 'closed') this.buildContext();
       let running = await this.resumeContext();
       if (token !== this.token) return;
@@ -282,14 +319,33 @@ function updateBeatDot(activeBeat) {
     el.classList.toggle('pulse', Number(el.dataset.beat) === activeBeat);
   });
 }
-async function ensureWakeLock() {
+// `fromUser` marks the explicit "Pantalla activa" toggle: only then is a failure
+// worth a toast. Every other call is opportunistic — at load time no gesture has
+// happened yet, and most browsers only grant the lock while handling one, so a
+// rejection there is expected and must stay silent.
+async function ensureWakeLock(fromUser = false) {
+  if (fromUser) wakeFailures = 0;
   if (!state.wakeEnabled || state.mode !== 'show' || document.visibilityState !== 'visible') return;
-  if (wakeLock || !('wakeLock' in navigator)) return;
+  if (wakeLock) return;
+  if (!('wakeLock' in navigator) || typeof navigator.wakeLock?.request !== 'function') {
+    if (fromUser) {
+      notify(window.isSecureContext
+        ? 'Este navegador no puede mantener la pantalla encendida.'
+        : 'Mantener la pantalla encendida requiere abrir PULSO por HTTPS.', true);
+    }
+    return;
+  }
+  if (!fromUser && wakeFailures >= WAKE_MAX_SILENT_TRIES) return;
   try {
-    wakeLock = await navigator.wakeLock.request('screen');
-    wakeLock.addEventListener('release', () => { wakeLock = null; });
+    const sentinel = await navigator.wakeLock.request('screen');
+    wakeFailures = 0;
+    wakeLock = sentinel;
+    // The browser releases the lock by itself whenever the page stops being visible.
+    sentinel.addEventListener('release', () => { if (wakeLock === sentinel) wakeLock = null; });
   } catch {
-    if (!wakeErrorShown) { notify('El navegador no permitió mantener la pantalla encendida.', true); wakeErrorShown = true; }
+    wakeLock = null;
+    wakeFailures += 1;
+    if (fromUser) notify('El navegador no permitió mantener la pantalla encendida.', true);
   }
 }
 async function releaseWakeLock() {
@@ -461,7 +517,7 @@ function cycleBars() {
 function toggleWake() {
   state.wakeEnabled = !state.wakeEnabled;
   persist(); render();
-  if (state.wakeEnabled) void ensureWakeLock(); else void releaseWakeLock();
+  if (state.wakeEnabled) void ensureWakeLock(true); else void releaseWakeLock();
 }
 function changeMode(mode) {
   if (!['show','rehearsal'].includes(mode) || state.mode === mode) return;
@@ -763,6 +819,9 @@ document.addEventListener('visibilitychange',()=>{
 });
 window.addEventListener('pagehide',suspendForBackground);
 window.addEventListener('freeze',suspendForBackground);
+// Browsers grant the screen lock while handling a gesture, so retry on the first
+// taps instead of reporting a failure the user could not have avoided at load.
+document.addEventListener('pointerdown',()=>{ if(!wakeLock) void ensureWakeLock(); },true);
 document.addEventListener('keydown',event=>{
   if (document.querySelector('dialog[open]') || /^(INPUT|TEXTAREA|SELECT)$/.test(event.target.tagName) || event.target.isContentEditable) return;
   if (event.code==='Space') {

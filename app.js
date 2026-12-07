@@ -4,13 +4,36 @@ const MIN_BPM = 30;
 const MAX_BPM = 300;
 const MAX_SONGS = 200;
 const BPM_STEPS = [-5, -1, 1, 5];
-// The slider runs past 100 %: up to 100 % the output stays clean and 100 % lands at
-// full scale, and the last stretch drives the soft limiter, trading a little
-// saturation for the extra loudness in-ear monitors need.
+// The slider runs past 100 %: up to 100 % the output stays clean and 100 % lands just
+// under full scale (see CEILING in softLimitCurve), and the last stretch drives the
+// soft limiter, trading a little saturation for the extra loudness in-ear monitors need.
 const VOLUME_MAX = 1.5;
-const BOOST_GAIN = 2.4;
+// Past full scale the limiter pins the peak at 1 whatever we feed it, so this number
+// does not buy peak level: it decides how hard the click's tail is driven into
+// saturation, which is what actually raises loudness (and adds the harmonics that cut
+// through a drum kit). 4.2 lands the tail near the ceiling without turning the attack
+// into a crackle.
+const BOOST_GAIN = 4.2;
 const ACCENT_LEVEL = 1;
-const BEAT_LEVEL = .72;
+// Unaccented beats are most of what a drummer hears, so they sit just under the accent
+// instead of a full 3 dB below it; the accent still reads as an accent.
+const BEAT_LEVEL = .95;
+// Presence shelf on the master bus, before the limiter. Ears are most sensitive around
+// 3 kHz and a kit leaves a gap there, so a few dB here buys far more audible loudness
+// than raw gain would, and costs almost no headroom. Broad Q so every voice gets it,
+// not just the ones that happen to sit on the centre frequency.
+const PRESENCE_HZ = 3000;
+const PRESENCE_DB = 4;
+const PRESENCE_Q = .9;
+// Built in one place because the trim table below is measured through this exact filter.
+function createPresenceFilter(context) {
+  const filter = context.createBiquadFilter();
+  filter.type = 'peaking';
+  filter.frequency.setValueAtTime(PRESENCE_HZ, context.currentTime);
+  filter.Q.setValueAtTime(PRESENCE_Q, context.currentTime);
+  filter.gain.setValueAtTime(PRESENCE_DB, context.currentTime);
+  return filter;
+}
 // Click voices, all synthesised: the app ships no audio files so it stays offline-first.
 const CLICK_SOUNDS = [
   {id:'beep',    name:'Clásico',  hint:'Seno limpio'},
@@ -21,8 +44,11 @@ const CLICK_SOUNDS = [
 ];
 // Per-voice peak trim, measured by rendering each voice in an OfflineAudioContext, so
 // that level 1 peaks just under full scale on every sound and the volume slider means
-// the same thing whichever click is selected. Re-measure if a voice is retuned.
-const CLICK_TRIM = {beep: .96, digital: .83, wood: 1.101, stick: 1.171, cowbell: .854};
+// the same thing whichever click is selected. Measured through the presence shelf and
+// at both 44.1 and 48 kHz, worst case of the two, which is why the numbers sit well
+// below 1: the shelf adds gain, most of all to the voices with harmonics near 3 kHz.
+// Re-measure if a voice is retuned or the shelf is changed.
+const CLICK_TRIM = {beep: .798, digital: .590, wood: .719, stick: .810, cowbell: .782};
 function volumeToGain(volume) {
   const value = Math.max(0, Math.min(VOLUME_MAX, Number(volume) || 0));
   if (value <= 1) return Math.pow(value, 1.5); // Perceptual taper over the clean range.
@@ -234,31 +260,31 @@ function noiseLayer(context, out, when, {frequency, q, peak, decay, type = 'band
 const CLICK_VOICES = {
   beep(context, out, when, accent, level) {
     toneLayer(context, out, when, {
-      type: 'sine', from: accent ? 1760 : 1120, peak: level, decay: accent ? .055 : .045
+      type: 'sine', from: accent ? 1760 : 1120, peak: level, decay: accent ? .085 : .072
     });
   },
   digital(context, out, when, accent, level) {
     // Lowpassed so the square reads as "cutting" rather than brittle.
     toneLayer(context, out, when, {
       type: 'square', from: accent ? 1560 : 1040, peak: level,
-      decay: accent ? .042 : .034, cutoff: accent ? 7600 : 5600
+      decay: accent ? .070 : .058, cutoff: accent ? 7600 : 5600
     });
   },
   wood(context, out, when, accent, level) {
     const base = accent ? 1300 : 900;
     toneLayer(context, out, when, {
       type: 'triangle', from: base * 2.1, to: base, glide: .013,
-      peak: level, decay: accent ? .052 : .044
+      peak: level, decay: accent ? .096 : .082
     });
-    noiseLayer(context, out, when, {frequency: base * 2.6, q: 1.8, peak: level * .45, decay: .017});
+    noiseLayer(context, out, when, {frequency: base * 2.6, q: 1.8, peak: level * .34, decay: .022});
   },
   stick(context, out, when, accent, level) {
     noiseLayer(context, out, when, {
-      frequency: accent ? 3500 : 2500, q: .9, peak: level, decay: accent ? .038 : .03
+      frequency: accent ? 3500 : 2500, q: .9, peak: level, decay: accent ? .050 : .040
     });
     // A touch of tone gives the noise burst a definite pitch, like real claves.
     toneLayer(context, out, when, {
-      type: 'triangle', from: accent ? 2600 : 1900, peak: level * .6, decay: .022
+      type: 'triangle', from: accent ? 2600 : 1900, peak: level * .6, decay: .030
     });
   },
   cowbell(context, out, when, accent, level) {
@@ -269,7 +295,7 @@ const CLICK_VOICES = {
     band.frequency.setValueAtTime(root * 1.9, when);
     band.Q.setValueAtTime(2.4, when);
     const env = context.createGain();
-    percEnvelope(env.gain, when, level, accent ? .14 : .1);
+    percEnvelope(env.gain, when, level, accent ? .17 : .125);
     band.connect(env); env.connect(out);
     const nodes = [band, env];
     let last = null;
@@ -288,17 +314,21 @@ const CLICK_VOICES = {
 };
 // Soft limiter: linear below the knee, tanh-shaped above it, so pushing the volume
 // past full scale saturates gracefully instead of clipping hard at the output.
+// Scaled to CEILING rather than to 1: with 4x oversampling the reconstruction filter
+// rings on an attack this sharp and overshoots the curve's own maximum by a few tenths
+// of a dB, which the device mixer would clip. Measured worst case was +0.3 dB.
 function softLimitCurve() {
   const samples = 4096;
   const curve = new Float32Array(samples);
   const knee = .7;
+  const CEILING = .95;
   for (let i = 0; i < samples; i++) {
     const x = (i / (samples - 1)) * 2 - 1;
     const magnitude = Math.abs(x);
     const shaped = magnitude <= knee
       ? magnitude
       : knee + (1 - knee) * Math.tanh((magnitude - knee) / (1 - knee));
-    curve[i] = Math.sign(x) * shaped;
+    curve[i] = Math.sign(x) * shaped * CEILING;
   }
   return curve;
 }
@@ -324,10 +354,14 @@ class AudioMetronome {
     const context = new AudioContextClass();
     const master = context.createGain();
     master.gain.setValueAtTime(0, context.currentTime);
+    const presence = createPresenceFilter(context);
     const limiter = context.createWaveShaper();
     limiter.curve = softLimitCurve();
     limiter.oversample = '4x'; // Keeps saturation from aliasing into audible grit.
-    master.connect(limiter);
+    // The limiter stays last so it remains the single guarantee that nothing leaves
+    // the graph above full scale.
+    master.connect(presence);
+    presence.connect(limiter);
     this.routeOutput(context, limiter);
     context.addEventListener('statechange', () => {
       if (this.context !== context) return; // Stale context being disposed of.

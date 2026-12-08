@@ -1,5 +1,9 @@
 /* PULSO — Mobile-first, offline-first setlists and metronome. No external dependencies. */
 const STORAGE_KEY = 'pulso-state-v1';
+// Bump whenever initialSetlist() changes and every device should pick the new list up.
+// Doing so DISCARDS the setlists stored on that device, so only bump it when the shipped
+// list is meant to be the single source of truth again.
+const SEED_VERSION = 2;
 const MIN_BPM = 30;
 const MAX_BPM = 300;
 const MAX_SONGS = 200;
@@ -86,38 +90,42 @@ function escapeHtml(value) {
 }
 function id() { return globalThis.crypto?.randomUUID?.() ?? `song-${Date.now()}-${Math.random().toString(36).slice(2)}`; }
 function seededSong(title, artist, bpm) { return {id: id(), title, artist, bpm, notes: ''}; }
+// The band's setlist, shipped with the app: this is what anyone opening PULSO gets.
+// Generated from pulso-setlist-final-tocada.json, the source of truth — edit the export
+// and regenerate rather than hand-editing the list here, and bump SEED_VERSION so the
+// devices that already have data take the new one.
 function initialSetlist() {
   return {
     id: id(),
-    name: 'Setlist final · Tocada',
-    updatedAt: new Date().toISOString(),
+    name: "Setlist final · Tocada",
     songs: [
-      seededSong('Hard to Explain', 'The Strokes', 164),
-      seededSong('Fluorescent Adolescent', 'Arctic Monkeys', 112),
-      seededSong('El Camino', 'TOURISTA', 158),
-      seededSong('Lobo-hombre en París', 'La Unión', 145),
-      seededSong('Mala Gente', 'Juanes', 96),
-      seededSong('You Only Live Once', 'The Strokes', 121),
-      seededSong('Por Qué No Se Van', 'Los Prisioneros', 151),
-      seededSong('El Tesoro', 'El Mató a un Policía Motorizado', 115),
-      seededSong('Reptilia', 'The Strokes', 158),
-      seededSong('Sexo', 'Los Prisioneros', 144),
-      seededSong('Te Lo Pido de Rodillas', 'Los Iracundos', 80),
-      seededSong('Ya No Quiero Más Ska', 'JAS', 163),
-      seededSong('Under Cover of Darkness', 'The Strokes', 200),
-      seededSong('California', 'Los Vaguens', 100),
+      seededSong("Hard to Explain", "The Strokes", 164),
+      seededSong("Fluorescent Adolescent", "Arctic Monkeys", 112),
+      seededSong("El Camino", "TOURISTA", 158),
+      seededSong("Lobo-hombre en París", "La Unión", 145),
+      seededSong("Mala Gente", "Juanes", 96),
+      seededSong("Por Qué No Se Van", "Los Prisioneros", 151),
+      seededSong("Sexo", "Los Prisioneros", 144),
+      seededSong("El Tesoro", "El Mató a un Policía Motorizado", 115),
+      seededSong("Te Lo Pido de Rodillas", "Los Iracundos", 80),
+      seededSong("You Only Live Once", "The Strokes", 121),
+      seededSong("Take Me Out", "Franz Ferdinand", 142),
+      seededSong("Reptilia", "The Strokes", 158),
+      seededSong("Don’t Look Back in Anger", "Oasis", 81),
+      seededSong("California", "Los Vaguens", 100),
+      seededSong("Ya No Quiero Más Ska", "JAS", 163),
+      seededSong("Under Cover of Darkness", "The Strokes", 200)
     ],
     extras: [
-      seededSong('R U Mine?', 'Arctic Monkeys', 97),
-      seededSong('Take Me Out', 'Franz Ferdinand', 142),
-      seededSong('Don’t Look Back in Anger', 'Oasis', 81)
-    ]
+      seededSong("R U Mine?", "Arctic Monkeys", 97)
+    ],
+    updatedAt: new Date().toISOString()
   };
 }
 function defaultState() {
   const setlist = initialSetlist();
   return {
-    version: 1, mode: 'show', volume: .8, beatsPerBar: 4, wakeEnabled: true, clickSound: 'beep',
+    version: 1, seedVersion: SEED_VERSION, mode: 'show', volume: .8, beatsPerBar: 4, wakeEnabled: true, clickSound: 'beep',
     currentSetlistId: setlist.id, activeSongId: setlist.songs[0].id,
     setlists: [setlist]
   };
@@ -127,6 +135,20 @@ function loadState() {
     const data = JSON.parse(localStorage.getItem(STORAGE_KEY));
     if (!data || data.version !== 1 || !Array.isArray(data.setlists) || !data.setlists.length) return defaultState();
     if (!data.setlists.every(list => list && Array.isArray(list.songs) && Array.isArray(list.extras))) return defaultState();
+    // A device whose seed is out of date takes the shipped setlist, but keeps the
+    // settings the player chose: volume, click, bar and screen lock are theirs, the
+    // repertoire is the band's.
+    if (data.seedVersion !== SEED_VERSION) {
+      const fresh = defaultState();
+      return {
+        ...fresh,
+        mode: data.mode === 'rehearsal' ? 'rehearsal' : 'show',
+        volume: Math.max(0, Math.min(VOLUME_MAX, Number(data.volume) || 0)),
+        beatsPerBar: [3,4,6].includes(data.beatsPerBar) ? data.beatsPerBar : 4,
+        wakeEnabled: data.wakeEnabled !== false,
+        clickSound: CLICK_SOUNDS.some(sound => sound.id === data.clickSound) ? data.clickSound : 'beep'
+      };
+    }
     return {
       ...data,
       mode: data.mode === 'rehearsal' ? 'rehearsal' : 'show',

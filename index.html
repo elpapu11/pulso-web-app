@@ -93,6 +93,15 @@
       </form>
     </dialog>
     <input type="file" id="import-file" accept=".json,application/json" hidden>
+    <div id="more-menu" class="menu" role="menu" aria-labelledby="more-button" hidden>
+      <button class="menu-item" type="button" role="menuitem" data-action="rename-list">Renombrar setlist</button>
+      <button class="menu-item" type="button" role="menuitem" data-action="duplicate-list">Duplicar setlist</button>
+      <div class="menu-separator" role="separator"></div>
+      <button class="menu-item" type="button" role="menuitem" data-action="export">Exportar respaldo JSON</button>
+      <button class="menu-item" type="button" role="menuitem" data-action="import">Importar respaldo JSON</button>
+      <div class="menu-separator" role="separator"></div>
+      <button class="menu-item is-danger" type="button" role="menuitem" data-action="delete-list">Eliminar lista</button>
+    </div>
     <div id="toast" role="status" aria-live="polite" aria-atomic="true"></div>
     <script type="module" src="./app.js"></script>
   </body>

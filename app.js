@@ -81,7 +81,8 @@ const PATHS = {
   sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.42 1.42m11.3 11.3 1.42 1.42M2 12h2m16 0h2M4.93 19.07l1.42-1.42m11.3-11.3 1.42-1.42"/>',
   check: '<path d="m4 12 5 5L20 6"/>',
   alert: '<circle cx="12" cy="12" r="10"/><path d="M12 7v5m0 4h.01"/>',
-  headphones: '<path d="M3 14v-3a9 9 0 0 1 18 0v3M3 14h4v7H5a2 2 0 0 1-2-2v-5Zm14 0h4v5a2 2 0 0 1-2 2h-2v-7Z"/>'
+  headphones: '<path d="M3 14v-3a9 9 0 0 1 18 0v3M3 14h4v7H5a2 2 0 0 1-2-2v-5Zm14 0h4v5a2 2 0 0 1-2 2h-2v-7Z"/>',
+  more: '<circle cx="5" cy="12" r="1.6" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.6" fill="currentColor" stroke="none"/><circle cx="19" cy="12" r="1.6" fill="currentColor" stroke="none"/>'
 };
 function icon(name, size = 18) {
   return `<svg width="${size}" height="${size}" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${PATHS[name] || PATHS.music}</svg>`;
@@ -145,12 +146,28 @@ function adoptSeedId(data) {
   }
   delete data.seedVersion;
 }
+// Data saved before signatures existed only has timestamps. Adopting the current content
+// as "already synced" is safe only where the old timestamp check also said so; anything
+// else keeps showing pending until it is published again. That errs towards asking for a
+// publish that was not needed, never towards hiding an edit the band has not received.
+function adoptSyncSignature(list) {
+  if (!list || !list.remoteUpdatedAt || typeof list.syncedSignature === 'string') return;
+  // Guarded because this runs inside loadState's try, whose catch falls back to a fresh
+  // default state: an exception here would quietly wipe every setlist on the device.
+  // Failing to compute a signature only costs an extra publish, which is the right price.
+  try {
+    list.syncedSignature = list.syncedAt === list.updatedAt ? shareSignature(list) : null;
+  } catch {
+    list.syncedSignature = null;
+  }
+}
 function loadState() {
   try {
     const data = JSON.parse(localStorage.getItem(STORAGE_KEY));
     if (!data || data.version !== 1 || !Array.isArray(data.setlists) || !data.setlists.length) return defaultState();
     if (!data.setlists.every(list => list && Array.isArray(list.songs) && Array.isArray(list.extras))) return defaultState();
     adoptSeedId(data);
+    data.setlists.forEach(adoptSyncSignature);
     return {
       ...data,
       mode: data.mode === 'rehearsal' ? 'rehearsal' : 'show',
@@ -190,6 +207,10 @@ function persistQuiet() {
   try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); }
   catch { notify('No se pudo guardar. Exporta tu setlist como respaldo.', true); }
 }
+// persistQuiet writes the state as it is. persist also stamps the current setlist as
+// modified, so it belongs ONLY to edits of the repertoire itself — songs, their order,
+// their fields, the setlist's name. Preferences and navigation use persistQuiet: they
+// are saved just the same, they simply are not changes to what the band would receive.
 function persist() {
   currentSetlist().updatedAt = new Date().toISOString();
   persistQuiet();
@@ -233,14 +254,26 @@ function bandKey() { try { return localStorage.getItem(SHARE_KEY_STORAGE) || '';
 function rememberBandKey(value) { try { localStorage.setItem(SHARE_KEY_STORAGE, value); } catch {} }
 function forgetBandKey() { try { localStorage.removeItem(SHARE_KEY_STORAGE); } catch {} }
 
-// `syncedAt` is the local stamp at the last successful publish, so a setlist edited since
-// then shows as pending. `remoteUpdatedAt` is the server's own stamp, which is what the
-// server compares against to refuse clobbering somebody else's work.
+// `remoteUpdatedAt` is the server's own stamp, which is what the server compares against
+// to refuse clobbering somebody else's work. `syncedSignature` is what the repertoire
+// looked like the last time it reached the server; `syncedAt` is kept alongside it for
+// older data and for anything that wants a timestamp.
 function isPublished(list) { return !!list.remoteUpdatedAt; }
-function hasPendingChanges(list) { return isPublished(list) && list.syncedAt !== list.updatedAt; }
-function markSynced(list, remote) {
+// Pending changes are decided from the publishable content alone, never from a
+// timestamp. A stamp moves every time anything is written to disk — picking a song,
+// nudging the volume, switching to Show — and none of that changes what the band would
+// receive. Comparing the content itself means the indicator cannot drift.
+function shareSignature(list) { return JSON.stringify(shareable(list)); }
+function hasPendingChanges(list) {
+  return isPublished(list) && list.syncedSignature !== shareSignature(list);
+}
+function markSynced(list, remote, sentSignature) {
   list.remoteUpdatedAt = remote.updatedAt;
   list.syncedAt = list.updatedAt;
+  // Deliberately the signature of what was SENT, not of the setlist as it stands now:
+  // an edit made while the request was in flight never reached the server, so a slow
+  // response must not mark it as published.
+  list.syncedSignature = sentSignature;
   persistQuiet();
 }
 // Shared setlists only carry the fields the server keeps, so local bookkeeping such as
@@ -727,15 +760,27 @@ function renderEditSection(section, title) {
     </div>
   </section>`;
 }
+// Three states, and only the publishable content can move between them. The wording
+// deliberately avoids promising anything about other devices: publishing puts the setlist
+// on the server, and the band picks it up when they open Compartidos.
+function shareStatus(list) {
+  if (!isPublished(list)) {
+    return {label: 'Solo local', tone: '',
+      hint: 'Este setlist solo existe en este dispositivo. Publícalo para que la banda pueda recuperarlo.'};
+  }
+  if (hasPendingChanges(list)) {
+    return {label: 'Cambios pendientes', tone: 'is-pending',
+      hint: 'Has editado el repertorio desde la última publicación. Pulsa Publicar para enviarlo.'};
+  }
+  return {label: 'Publicado', tone: 'is-live',
+    hint: 'La versión del servidor coincide con la de este dispositivo. La banda la verá al abrir Compartidos.'};
+}
 function renderRehearsalQueue() {
   return `<div class="library-toolbar">
     <button class="button quiet" data-action="new-list">${icon('plus',15)} Nuevo</button>
-    <button class="button quiet" data-action="rename-list">${icon('edit',14)} Renombrar</button>
-    <button class="button quiet" data-action="publish" title="Publicar este setlist para toda la banda">${icon('upload',15)} Publicar</button>
-    <button class="button quiet" data-action="share-list" title="Ver los setlists de la banda">${icon('list',15)} Compartidos</button>
-    <button class="button quiet" data-action="export">${icon('download',15)} Exportar</button>
-    <button class="button quiet" data-action="import">${icon('upload',15)} Importar</button>
-    <button class="button danger-outline" data-action="delete-list" title="Eliminar el setlist actual">Eliminar lista</button>
+    <button class="button quiet" data-action="publish" title="Enviar este setlist al servidor de la banda">${icon('upload',15)} Publicar</button>
+    <button class="button quiet" data-action="share-list" title="Ver y recuperar los setlists de la banda">${icon('list',15)} Compartidos</button>
+    <button class="button quiet" id="more-button" data-action="more" aria-haspopup="menu" aria-expanded="false" aria-controls="more-menu" title="Más acciones">${icon('more',15)} Más</button>
   </div>
   <div class="songs-card">
     <div class="songs-card-head"><h2 class="section-title">Editar repertorio</h2><span class="section-count">Guardado automático</span></div>
@@ -745,6 +790,9 @@ function renderRehearsalQueue() {
   </div>`;
 }
 function render() {
+  // The trigger lives inside #app and is about to be replaced, so an open menu would be
+  // left anchored to an element that no longer exists.
+  closeMoreMenu();
   normalizeCurrentSong();
   const list = currentSetlist();
   const queueScrollTop = document.querySelector('.queue-scroll')?.scrollTop ?? 0;
@@ -760,10 +808,7 @@ function render() {
           ${state.setlists.map(item=>`<option value="${escapeHtml(item.id)}" ${item.id===list.id?'selected':''}>${escapeHtml(item.name)}</option>`).join('')}
         </select></label>
         <p class="setlist-subtitle">${list.songs.length} canciones · ${list.extras.length} adicionales · ${state.mode==='show'?'Modo presentación':'Modo edición'}</p>
-        <p class="share-status ${isPublished(list)?(hasPendingChanges(list)?'is-pending':'is-live'):''}">${
-          !isPublished(list) ? 'Solo en este dispositivo'
-          : hasPendingChanges(list) ? 'Publicado · tienes cambios sin publicar'
-          : 'Publicado · lo ve toda la banda'}</p>
+        <p class="share-status ${shareStatus(list).tone}" title="${escapeHtml(shareStatus(list).hint)}">${shareStatus(list).label}</p>
       </div>
       <div class="mode-switch" role="group" aria-label="Modo de uso">
         <button class="mode-button ${state.mode==='show'?'active':''}" data-action="mode" data-mode="show" aria-pressed="${state.mode==='show'}">${icon('headphones',15)} Show</button>
@@ -786,7 +831,7 @@ function changeSong(songId) {
   if (state.activeSongId === songId) return;
   metronome.stop();
   state.activeSongId = songId;
-  persist(); render();
+  persistQuiet(); render();
 }
 function moveActive(direction) {
   const songs = allSongs();
@@ -819,25 +864,25 @@ function applyVolume(raw) {
 function changeClickSound(soundId) {
   if (!CLICK_SOUNDS.some(sound => sound.id === soundId) || soundId === state.clickSound) return;
   state.clickSound = soundId;
-  persist();
+  persistQuiet();
   if (metronome.playing) return; // The change is audible on the next beat.
   void metronome.preview();
 }
 function cycleBars() {
   state.beatsPerBar = ({3:4,4:6,6:3})[state.beatsPerBar];
-  persist();
+  persistQuiet();
   if (metronome.playing) void metronome.start(activeSong().bpm);
   else render();
 }
 function toggleWake() {
   state.wakeEnabled = !state.wakeEnabled;
-  persist(); render();
+  persistQuiet(); render();
   if (state.wakeEnabled) void ensureWakeLock(true); else void releaseWakeLock();
 }
 function changeMode(mode) {
   if (!['show','rehearsal'].includes(mode) || state.mode === mode) return;
   state.mode = mode;
-  persist(); render();
+  persistQuiet(); render();
   if (mode === 'show') void ensureWakeLock(); else void releaseWakeLock();
 }
 function switchSetlist(listId) {
@@ -845,7 +890,7 @@ function switchSetlist(listId) {
   metronome.stop();
   state.currentSetlistId = listId;
   state.activeSongId = allSongs()[0]?.id || null;
-  persist(); render();
+  persistQuiet(); render();
 }
 function moveSong(id, section, direction) {
   if (!['songs','extras'].includes(section)) return;
@@ -956,9 +1001,10 @@ async function publishSetlist() {
   const key = await requireBandKey();
   if (!key) return;
   const payload = {setlist: shareable(list), expectedUpdatedAt: list.remoteUpdatedAt ?? null};
+  const sent = JSON.stringify(payload.setlist); // Exactly what the server is being given.
   try {
     const {setlist} = await api.save(list.id, payload, key);
-    markSynced(list, setlist);
+    markSynced(list, setlist, sent);
     remoteIndex = null;
     notify('Setlist publicado para toda la banda');
   } catch (error) {
@@ -973,7 +1019,7 @@ async function publishSetlist() {
       if (!overwrite) return;
       try {
         const {setlist} = await api.save(list.id, {...payload, force: true}, key);
-        markSynced(list, setlist);
+        markSynced(list, setlist, sent);
         remoteIndex = null;
         notify('Setlist publicado, reemplazando la versión del servidor');
       } catch (retry) { handleShareError(retry); }
@@ -989,6 +1035,13 @@ async function openSharedSetlist(listId) {
   try {
     const {setlist} = await api.fetchOne(listId);
     const existing = state.setlists.find(item => item.id === setlist.id);
+    if (existing && hasPendingChanges(existing)) {
+      const keep = !window.confirm(
+        `«${existing.name}» tiene cambios que todavía no has publicado.` +
+        '\n\nAceptar: descartarlos y quedarte con la versión del servidor.' +
+        '\nCancelar: dejar tus cambios como están.');
+      if (keep) return;
+    }
     const local = existing || {id: setlist.id};
     const stamp = new Date().toISOString();
     Object.assign(local, {
@@ -997,6 +1050,7 @@ async function openSharedSetlist(listId) {
       extras: setlist.extras.map(song => ({...song, id: id()})),
       updatedAt: stamp, syncedAt: stamp, remoteUpdatedAt: setlist.updatedAt
     });
+    local.syncedSignature = shareSignature(local); // Freshly pulled: nothing pending.
     if (!existing) state.setlists.push(local);
     metronome.stop();
     state.currentSetlistId = local.id;
@@ -1048,21 +1102,128 @@ async function deleteSharedSetlist(listId, name) {
   try {
     await api.remove(listId, key);
     const local = state.setlists.find(item => item.id === listId);
-    if (local) { delete local.remoteUpdatedAt; delete local.syncedAt; persistQuiet(); }
+    if (local) {
+      delete local.remoteUpdatedAt; delete local.syncedAt; delete local.syncedSignature;
+      persistQuiet();
+    }
     remoteIndex = null;
     notify('Setlist quitado de los compartidos');
     void showShareDialog();
   } catch (error) { handleShareError(error); }
 }
+// Three operations share this dialog: rename, new (optionally copying the current list)
+// and duplicate, which is "new" with the copy forced on, reusing the same creation path.
+const SETLIST_DIALOG = {
+  rename:    {title: 'Renombrar setlist', submit: 'Guardar nombre'},
+  new:       {title: 'Nuevo setlist',     submit: 'Crear setlist'},
+  duplicate: {title: 'Duplicar setlist',  submit: 'Duplicar'}
+};
+// ---- Overflow menu -------------------------------------------------------------------
+// Plain DOM, no library. It lives on <body> and is placed from the trigger's rectangle,
+// so a scrolling ancestor cannot clip it and it stays where it was put in landscape.
+const MENU_GAP = 6, MENU_MARGIN = 8;
+function moreMenuOpen() { return !document.getElementById('more-menu').hidden; }
+// Geometry only, so it can be checked without a browser: given where the button is, how
+// big the menu is and how big the window is, where does the menu go? Right-aligned to the
+// button, below it when it fits and above it when it does not — which is what happens on
+// a phone held sideways, where there is very little room underneath — and always clamped
+// inside the viewport so it cannot end up half off-screen.
+function menuPosition(anchor, menu, viewport) {
+  const below = anchor.bottom + MENU_GAP;
+  const fitsBelow = below + menu.height <= viewport.height - MENU_MARGIN;
+  const above = anchor.top - MENU_GAP - menu.height;
+  const maxTop = Math.max(MENU_MARGIN, viewport.height - menu.height - MENU_MARGIN);
+  const top = Math.max(MENU_MARGIN, Math.min(fitsBelow ? below : above, maxTop));
+  const maxLeft = Math.max(MENU_MARGIN, viewport.width - menu.width - MENU_MARGIN);
+  const left = Math.max(MENU_MARGIN, Math.min(anchor.right - menu.width, maxLeft));
+  return {top: Math.round(top), left: Math.round(left)};
+}
+function placeMoreMenu(menu, trigger) {
+  const at = trigger.getBoundingClientRect();
+  const box = menu.getBoundingClientRect();
+  const {top, left} = menuPosition(at, box, {width: window.innerWidth, height: window.innerHeight});
+  menu.style.top = `${top}px`;
+  menu.style.left = `${left}px`;
+}
+function menuItems() {
+  return [...document.querySelectorAll('#more-menu .menu-item:not([disabled])')];
+}
+function openMoreMenu() {
+  const menu = document.getElementById('more-menu');
+  const trigger = document.getElementById('more-button');
+  if (!menu || !trigger) return;
+  menu.hidden = false;
+  menu.style.visibility = 'hidden'; // Measure before showing, so it never flashes misplaced.
+  placeMoreMenu(menu, trigger);
+  menu.style.visibility = '';
+  trigger.setAttribute('aria-expanded', 'true');
+  menuItems()[0]?.focus();
+}
+function closeMoreMenu({restoreFocus = false} = {}) {
+  const menu = document.getElementById('more-menu');
+  if (!menu || menu.hidden) return;
+  menu.hidden = true;
+  const trigger = document.getElementById('more-button');
+  trigger?.setAttribute('aria-expanded', 'false');
+  if (restoreFocus) trigger?.focus();
+}
+function toggleMoreMenu() {
+  if (moreMenuOpen()) closeMoreMenu({restoreFocus: true});
+  else openMoreMenu();
+}
+function moveMenuFocus(step) {
+  const items = menuItems();
+  if (!items.length) return;
+  const at = items.indexOf(document.activeElement);
+  const next = at < 0 ? 0 : (at + step + items.length) % items.length;
+  items[next].focus();
+}
+function wireMoreMenu() {
+  const menu = document.getElementById('more-menu');
+  menu.addEventListener('click', event => {
+    const item = event.target.closest('.menu-item');
+    if (!item) return;
+    // Closed first: several of these open a dialog, and a menu left hanging over it
+    // would be both ugly and reachable by tab.
+    closeMoreMenu();
+    onClick(event);
+  });
+  menu.addEventListener('keydown', event => {
+    if (event.key === 'ArrowDown') { event.preventDefault(); moveMenuFocus(1); }
+    else if (event.key === 'ArrowUp') { event.preventDefault(); moveMenuFocus(-1); }
+    else if (event.key === 'Home') { event.preventDefault(); menuItems()[0]?.focus(); }
+    else if (event.key === 'End') { event.preventDefault(); menuItems().at(-1)?.focus(); }
+    else if (event.key === 'Tab') closeMoreMenu(); // Let focus continue past it.
+  });
+  document.addEventListener('keydown', event => {
+    if (event.key === 'Escape' && moreMenuOpen()) {
+      event.preventDefault();
+      closeMoreMenu({restoreFocus: true});
+    }
+  });
+  // A tap anywhere else dismisses it, including on the trigger, which toggles instead.
+  document.addEventListener('pointerdown', event => {
+    if (!moreMenuOpen()) return;
+    if (event.target.closest('#more-menu') || event.target.closest('#more-button')) return;
+    closeMoreMenu();
+  });
+  // The anchor moves out from under a fixed menu when the page scrolls or rotates, so
+  // rather than chase it, close.
+  window.addEventListener('resize', () => closeMoreMenu());
+  window.addEventListener('scroll', () => closeMoreMenu(), true);
+}
 function openSetlistDialog(operation) {
   const form = document.getElementById('setlist-form');
   form.reset();
+  const labels = SETLIST_DIALOG[operation] || SETLIST_DIALOG.new;
   document.getElementById('setlist-operation').value = operation;
-  document.getElementById('setlist-dialog-title').textContent = operation==='rename'?'Renombrar setlist':'Nuevo setlist';
-  document.getElementById('setlist-submit').textContent = operation==='rename'?'Guardar nombre':'Crear setlist';
-  document.getElementById('copy-list-label').hidden = operation === 'rename';
+  document.getElementById('setlist-dialog-title').textContent = labels.title;
+  document.getElementById('setlist-submit').textContent = labels.submit;
+  // Duplicating always copies, so the choice would be noise.
+  document.getElementById('copy-list-label').hidden = operation !== 'new';
   document.getElementById('copy-current').checked = true;
-  form.elements.name.value = operation==='rename' ? currentSetlist().name : '';
+  form.elements.name.value = operation === 'rename' ? currentSetlist().name
+    : operation === 'duplicate' ? `Copia de ${currentSetlist().name}`.slice(0, 70) : '';
   document.getElementById('setlist-dialog').showModal();
   form.elements.name.focus();
 }
@@ -1076,7 +1237,7 @@ function setlistFormSubmit(event) {
     notify('Nombre guardado');
   } else {
     const existing = currentSetlist();
-    const copy = document.getElementById('copy-current').checked;
+    const copy = operation === 'duplicate' || document.getElementById('copy-current').checked;
     const newList = {id:id(),name, updatedAt:new Date().toISOString(),
       songs:copy?existing.songs.map(song=>({...song,id:id()})):[],
       extras:copy?existing.extras.map(song=>({...song,id:id()})):[]};
@@ -1084,7 +1245,7 @@ function setlistFormSubmit(event) {
     metronome.stop();
     state.currentSetlistId = newList.id;
     state.activeSongId = newList.songs[0]?.id ?? newList.extras[0]?.id ?? null;
-    notify('Setlist creado');
+    notify(operation === 'duplicate' ? 'Setlist duplicado · solo local' : 'Setlist creado');
   }
   document.getElementById('setlist-dialog').close();
   persist(); render();
@@ -1096,7 +1257,7 @@ function deleteSetlist() {
   state.setlists = state.setlists.filter(list=>list.id!==state.currentSetlistId);
   state.currentSetlistId = state.setlists[0].id;
   state.activeSongId = allSongs()[0]?.id ?? null;
-  persist(); render(); notify('Setlist eliminado');
+  persistQuiet(); render(); notify('Setlist eliminado');
 }
 function toExportObject(list) {
   return {format:'pulso-setlist',version:1,exportedAt:new Date().toISOString(), setlist:{
@@ -1141,7 +1302,7 @@ async function importSetlist(event) {
     state.setlists.push(list); // Always import as a NEW setlist; never overwrite.
     state.currentSetlistId = list.id;
     state.activeSongId = list.songs[0]?.id ?? list.extras[0]?.id ?? null;
-    persist(); render(); notify(`Importado: ${list.name}`);
+    persistQuiet(); render(); notify(`Importado: ${list.name}`);
   } catch(error) { console.error(error); notify(error.message || 'No se pudo importar el archivo.',true); }
 }
 
@@ -1167,6 +1328,8 @@ function onClick(event) {
     case 'move': moveSong(songId,section,Number(button.dataset.direction)); break;
     case 'new-list': openSetlistDialog('new'); break;
     case 'rename-list': openSetlistDialog('rename'); break;
+    case 'duplicate-list': openSetlistDialog('duplicate'); break;
+    case 'more': toggleMoreMenu(); break;
     case 'delete-list': deleteSetlist(); break;
     case 'publish': void publishSetlist(); break;
     case 'share-list': void showShareDialog(); break;
@@ -1180,6 +1343,7 @@ function onClick(event) {
 app.addEventListener('click',onClick);
 // The dialogs sit outside #app, so they need the delegate too or their buttons do nothing.
 document.getElementById('share-dialog').addEventListener('click',onClick);
+wireMoreMenu();
 document.getElementById('forget-key').addEventListener('click',()=>{
   forgetBandKey();
   document.getElementById('forget-key').hidden = true;
@@ -1188,7 +1352,7 @@ document.getElementById('forget-key').addEventListener('click',()=>{
 app.addEventListener('change', event => {
   if (event.target.id==='setlist-picker') switchSetlist(event.target.value);
   if (event.target.dataset.input==='volume') {
-    state.volume=applyVolume(event.target.value); persist();
+    state.volume=applyVolume(event.target.value); persistQuiet();
     void metronome.preview(); // Let the new level be judged by ear right away.
   }
   if (event.target.dataset.input==='click-sound') changeClickSound(event.target.value);

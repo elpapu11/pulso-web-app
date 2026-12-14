@@ -1,4 +1,4 @@
-const CACHE_NAME = 'pulso-shell-v4';
+const CACHE_NAME = 'pulso-shell-v5';
 const APP_FILES = [
   './',
   './index.html',
@@ -24,6 +24,10 @@ self.addEventListener('fetch', event => {
   if (event.request.method !== 'GET') return;
   const url = new URL(event.request.url);
   if (url.origin !== self.location.origin) return;
+  // The shared setlists are live data, not shell: caching them would hand back a stale
+  // list long after somebody published a change, and stale-while-revalidate would hide
+  // it until the launch after that.
+  if (url.pathname.startsWith('/api/')) return;
   // Stale-while-revalidate: instant offline start, but a fresh copy is stored for
   // the next launch instead of serving the first cached version forever.
   event.respondWith(

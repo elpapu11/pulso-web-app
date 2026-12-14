@@ -1,9 +1,10 @@
 /* PULSO — Mobile-first, offline-first setlists and metronome. No external dependencies. */
 const STORAGE_KEY = 'pulso-state-v1';
-// Bump whenever initialSetlist() changes and every device should pick the new list up.
-// Doing so DISCARDS the setlists stored on that device, so only bump it when the shipped
-// list is meant to be the single source of truth again.
-const SEED_VERSION = 2;
+// The shipped setlist exists so a brand new device has something to play before it ever
+// reaches the network. It is seeded once and then left alone: setlists are shared through
+// the server now, and re-seeding would delete work that other people published.
+const SEED_ID = 'tocada-2026-12';
+const SHARE_KEY_STORAGE = 'pulso-band-key';
 const MIN_BPM = 30;
 const MAX_BPM = 300;
 const MAX_SONGS = 200;
@@ -92,11 +93,11 @@ function id() { return globalThis.crypto?.randomUUID?.() ?? `song-${Date.now()}-
 function seededSong(title, artist, bpm) { return {id: id(), title, artist, bpm, notes: ''}; }
 // The band's setlist, shipped with the app: this is what anyone opening PULSO gets.
 // Generated from pulso-setlist-final-tocada.json, the source of truth — edit the export
-// and regenerate rather than hand-editing the list here, and bump SEED_VERSION so the
-// devices that already have data take the new one.
+// and regenerate rather than hand-editing the list here. It carries a fixed id so that
+// publishing it updates one shared entry instead of one copy per phone.
 function initialSetlist() {
   return {
-    id: id(),
+    id: SEED_ID,
     name: "Setlist final · Tocada",
     songs: [
       seededSong("Hard to Explain", "The Strokes", 164),
@@ -125,30 +126,31 @@ function initialSetlist() {
 function defaultState() {
   const setlist = initialSetlist();
   return {
-    version: 1, seedVersion: SEED_VERSION, mode: 'show', volume: .8, beatsPerBar: 4, wakeEnabled: true, clickSound: 'beep',
+    version: 1, mode: 'show', volume: .8, beatsPerBar: 4, wakeEnabled: true, clickSound: 'beep',
     currentSetlistId: setlist.id, activeSongId: setlist.songs[0].id,
     setlists: [setlist]
   };
+}
+// One-time repair. The previous release shipped the setlist with a freshly generated id,
+// so every phone ended up with a different one for the same list, and publishing would
+// have created one duplicate entry per device. That release also left every device
+// holding exactly one setlist and stamped it `seedVersion: 2`, which identifies the
+// affected devices and their shipped copy without having to guess by name.
+function adoptSeedId(data) {
+  if (data.seedVersion !== 2) return;
+  if (data.setlists.length === 1 && !data.setlists.some(item => item.id === SEED_ID)) {
+    const only = data.setlists[0];
+    if (data.currentSetlistId === only.id) data.currentSetlistId = SEED_ID;
+    only.id = SEED_ID;
+  }
+  delete data.seedVersion;
 }
 function loadState() {
   try {
     const data = JSON.parse(localStorage.getItem(STORAGE_KEY));
     if (!data || data.version !== 1 || !Array.isArray(data.setlists) || !data.setlists.length) return defaultState();
     if (!data.setlists.every(list => list && Array.isArray(list.songs) && Array.isArray(list.extras))) return defaultState();
-    // A device whose seed is out of date takes the shipped setlist, but keeps the
-    // settings the player chose: volume, click, bar and screen lock are theirs, the
-    // repertoire is the band's.
-    if (data.seedVersion !== SEED_VERSION) {
-      const fresh = defaultState();
-      return {
-        ...fresh,
-        mode: data.mode === 'rehearsal' ? 'rehearsal' : 'show',
-        volume: Math.max(0, Math.min(VOLUME_MAX, Number(data.volume) || 0)),
-        beatsPerBar: [3,4,6].includes(data.beatsPerBar) ? data.beatsPerBar : 4,
-        wakeEnabled: data.wakeEnabled !== false,
-        clickSound: CLICK_SOUNDS.some(sound => sound.id === data.clickSound) ? data.clickSound : 'beep'
-      };
-    }
+    adoptSeedId(data);
     return {
       ...data,
       mode: data.mode === 'rehearsal' ? 'rehearsal' : 'show',
@@ -184,10 +186,13 @@ function activeLocation() {
   if (extraIdx !== -1) return {section:'extras', index:extraIdx, count:list.extras.length};
   return {section:'songs', index:0, count:list.songs.length};
 }
-function persist() {
-  currentSetlist().updatedAt = new Date().toISOString();
+function persistQuiet() {
   try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); }
   catch { notify('No se pudo guardar. Exporta tu setlist como respaldo.', true); }
+}
+function persist() {
+  currentSetlist().updatedAt = new Date().toISOString();
+  persistQuiet();
 }
 function notify(text, error = false) {
   window.clearTimeout(toastTimer);
@@ -195,6 +200,57 @@ function notify(text, error = false) {
   toastEl.className = error ? 'visible error' : 'visible';
   toastTimer = window.setTimeout(() => { toastEl.className = ''; }, 3600);
 }
+// ---- Shared setlists ----------------------------------------------------------------
+// The server is where the band meets; the copy on this device is what actually plays.
+// Nothing here is ever awaited before a click sounds, and every failure is survivable:
+// losing the network costs you publishing, never playing.
+const api = {
+  async call(method, path = '', {body, key} = {}) {
+    const response = await fetch(`/api/setlists${path}`, {
+      method,
+      headers: {...(key ? {'x-pulso-key': key} : {}), ...(body ? {'content-type': 'application/json'} : {})},
+      ...(body ? {body: JSON.stringify(body)} : {})
+    });
+    let data = {};
+    try { data = await response.json(); } catch {}
+    if (!response.ok) {
+      const error = new Error(data.error || `Error ${response.status}`);
+      error.status = response.status;
+      error.conflict = data.conflict === true;
+      error.setlist = data.setlist;
+      throw error;
+    }
+    return data;
+  },
+  index() { return this.call('GET'); },
+  fetchOne(listId) { return this.call('GET', `/${encodeURIComponent(listId)}`); },
+  save(listId, payload, key) { return this.call('PUT', `/${encodeURIComponent(listId)}`, {body: payload, key}); },
+  remove(listId, key) { return this.call('DELETE', `/${encodeURIComponent(listId)}`, {key}); }
+};
+// Kept out of `state` on purpose: the key is this device's, and state is what gets
+// exported to a file and handed around.
+function bandKey() { try { return localStorage.getItem(SHARE_KEY_STORAGE) || ''; } catch { return ''; } }
+function rememberBandKey(value) { try { localStorage.setItem(SHARE_KEY_STORAGE, value); } catch {} }
+function forgetBandKey() { try { localStorage.removeItem(SHARE_KEY_STORAGE); } catch {} }
+
+// `syncedAt` is the local stamp at the last successful publish, so a setlist edited since
+// then shows as pending. `remoteUpdatedAt` is the server's own stamp, which is what the
+// server compares against to refuse clobbering somebody else's work.
+function isPublished(list) { return !!list.remoteUpdatedAt; }
+function hasPendingChanges(list) { return isPublished(list) && list.syncedAt !== list.updatedAt; }
+function markSynced(list, remote) {
+  list.remoteUpdatedAt = remote.updatedAt;
+  list.syncedAt = list.updatedAt;
+  persistQuiet();
+}
+// Shared setlists only carry the fields the server keeps, so local bookkeeping such as
+// song ids never travels.
+function shareable(list) {
+  const strip = ({title, artist, bpm, notes}) => ({title, artist, bpm, notes});
+  return {name: list.name, songs: list.songs.map(strip), extras: list.extras.map(strip)};
+}
+let remoteIndex = null; // Last listing seen, so the dialog opens without waiting.
+
 function normalizeCurrentSong() {
   if (!allSongs().some(song => song.id === state.activeSongId)) state.activeSongId = allSongs()[0]?.id || null;
 }
@@ -675,6 +731,8 @@ function renderRehearsalQueue() {
   return `<div class="library-toolbar">
     <button class="button quiet" data-action="new-list">${icon('plus',15)} Nuevo</button>
     <button class="button quiet" data-action="rename-list">${icon('edit',14)} Renombrar</button>
+    <button class="button quiet" data-action="publish" title="Publicar este setlist para toda la banda">${icon('upload',15)} Publicar</button>
+    <button class="button quiet" data-action="share-list" title="Ver los setlists de la banda">${icon('list',15)} Compartidos</button>
     <button class="button quiet" data-action="export">${icon('download',15)} Exportar</button>
     <button class="button quiet" data-action="import">${icon('upload',15)} Importar</button>
     <button class="button danger-outline" data-action="delete-list" title="Eliminar el setlist actual">Eliminar lista</button>
@@ -702,6 +760,10 @@ function render() {
           ${state.setlists.map(item=>`<option value="${escapeHtml(item.id)}" ${item.id===list.id?'selected':''}>${escapeHtml(item.name)}</option>`).join('')}
         </select></label>
         <p class="setlist-subtitle">${list.songs.length} canciones · ${list.extras.length} adicionales · ${state.mode==='show'?'Modo presentación':'Modo edición'}</p>
+        <p class="share-status ${isPublished(list)?(hasPendingChanges(list)?'is-pending':'is-live'):''}">${
+          !isPublished(list) ? 'Solo en este dispositivo'
+          : hasPendingChanges(list) ? 'Publicado · tienes cambios sin publicar'
+          : 'Publicado · lo ve toda la banda'}</p>
       </div>
       <div class="mode-switch" role="group" aria-label="Modo de uso">
         <button class="mode-button ${state.mode==='show'?'active':''}" data-action="mode" data-mode="show" aria-pressed="${state.mode==='show'}">${icon('headphones',15)} Show</button>
@@ -868,6 +930,130 @@ function deleteSong() {
   document.getElementById('song-dialog').close();
   persist(); render(); notify('Canción eliminada');
 }
+// Asked for once per device and remembered, because being prompted before every save was
+// the thing that would stop anyone using this. Returns '' if the player backs out.
+async function requireBandKey() {
+  const saved = bandKey();
+  if (saved) return saved;
+  const typed = window.prompt('Clave de la banda para publicar cambios:');
+  const trimmed = (typed ?? '').trim();
+  if (!trimmed) return '';
+  rememberBandKey(trimmed);
+  return trimmed;
+}
+// A rejected key is worth forgetting: otherwise a typo would be stored and every later
+// publish would fail with no way back short of clearing the site data.
+function handleShareError(error) {
+  if (error.status === 401) {
+    forgetBandKey();
+    notify('Clave incorrecta. Se te volverá a pedir.', true);
+  } else {
+    notify(error.message || 'No se pudo conectar.', true);
+  }
+}
+async function publishSetlist() {
+  const list = currentSetlist();
+  const key = await requireBandKey();
+  if (!key) return;
+  const payload = {setlist: shareable(list), expectedUpdatedAt: list.remoteUpdatedAt ?? null};
+  try {
+    const {setlist} = await api.save(list.id, payload, key);
+    markSynced(list, setlist);
+    remoteIndex = null;
+    notify('Setlist publicado para toda la banda');
+  } catch (error) {
+    if (error.conflict) {
+      // Somebody published between this device's last sync and now. Overwriting is a
+      // real choice with a real cost, so it is never made silently.
+      const when = error.setlist?.updatedAt ? new Date(error.setlist.updatedAt).toLocaleString() : 'hace poco';
+      const overwrite = window.confirm(
+        `Alguien más publicó cambios (${when}).` +
+        '\n\nAceptar: sobrescribir con TU versión, descartando la del servidor.' +
+        '\nCancelar: dejarlo como está y abrir la del servidor desde «Compartidos».');
+      if (!overwrite) return;
+      try {
+        const {setlist} = await api.save(list.id, {...payload, force: true}, key);
+        markSynced(list, setlist);
+        remoteIndex = null;
+        notify('Setlist publicado, reemplazando la versión del servidor');
+      } catch (retry) { handleShareError(retry); }
+      return;
+    }
+    handleShareError(error);
+  }
+  render();
+}
+// Pulls a shared setlist in. An id already here is refreshed in place rather than added
+// again: duplicate names with no way to tell them apart is exactly what this replaces.
+async function openSharedSetlist(listId) {
+  try {
+    const {setlist} = await api.fetchOne(listId);
+    const existing = state.setlists.find(item => item.id === setlist.id);
+    const local = existing || {id: setlist.id};
+    const stamp = new Date().toISOString();
+    Object.assign(local, {
+      name: setlist.name,
+      songs: setlist.songs.map(song => ({...song, id: id()})),
+      extras: setlist.extras.map(song => ({...song, id: id()})),
+      updatedAt: stamp, syncedAt: stamp, remoteUpdatedAt: setlist.updatedAt
+    });
+    if (!existing) state.setlists.push(local);
+    metronome.stop();
+    state.currentSetlistId = local.id;
+    state.activeSongId = local.songs[0]?.id ?? local.extras[0]?.id ?? null;
+    persistQuiet();
+    document.getElementById('share-dialog')?.close();
+    render();
+    notify(existing ? 'Setlist actualizado desde el servidor' : 'Setlist compartido añadido');
+  } catch (error) { handleShareError(error); }
+}
+function renderShareList(entries) {
+  if (!entries.length) {
+    return '<p class="empty-message">Todavía no hay setlists compartidos. Publica uno desde «Publicar».</p>';
+  }
+  return entries.map(entry => {
+    const here = state.setlists.some(item => item.id === entry.id);
+    const when = entry.updatedAt ? new Date(entry.updatedAt).toLocaleDateString() : '';
+    return `<div class="share-row">
+      <div class="share-row-info">
+        <span class="share-row-name">${escapeHtml(entry.name || entry.id)}</span>
+        <span class="share-row-meta">${entry.songs ?? 0} canciones${entry.extras ? ` · ${entry.extras} adicionales` : ''}${when ? ` · ${when}` : ''}</span>
+      </div>
+      <button class="button small quiet" data-action="open-shared" data-id="${escapeHtml(entry.id)}">${here ? 'Actualizar' : 'Abrir'}</button>
+      <button class="icon-button" data-action="delete-shared" data-id="${escapeHtml(entry.id)}" data-name="${escapeHtml(entry.name || entry.id)}" title="Quitar de compartidos" aria-label="Quitar de compartidos">×</button>
+    </div>`;
+  }).join('');
+}
+async function showShareDialog() {
+  const dialog = document.getElementById('share-dialog');
+  const target = document.getElementById('share-list');
+  const forget = document.getElementById('forget-key');
+  forget.hidden = !bandKey();
+  if (!dialog.open) dialog.showModal();
+  if (remoteIndex) target.innerHTML = renderShareList(remoteIndex);
+  else target.innerHTML = '<p class="empty-message">Cargando…</p>';
+  try {
+    const {setlists} = await api.index();
+    remoteIndex = setlists;
+    target.innerHTML = renderShareList(setlists);
+  } catch (error) {
+    // Offline is the normal case at a venue, so this is information, not an alarm.
+    target.innerHTML = `<p class="empty-message">${escapeHtml(error.message || 'Sin conexión')}. Lo que ya tienes aquí sigue funcionando.</p>`;
+  }
+}
+async function deleteSharedSetlist(listId, name) {
+  if (!window.confirm(`¿Quitar «${name}» de los setlists compartidos?\n\nSeguirá en los dispositivos que ya lo tengan.`)) return;
+  const key = await requireBandKey();
+  if (!key) return;
+  try {
+    await api.remove(listId, key);
+    const local = state.setlists.find(item => item.id === listId);
+    if (local) { delete local.remoteUpdatedAt; delete local.syncedAt; persistQuiet(); }
+    remoteIndex = null;
+    notify('Setlist quitado de los compartidos');
+    void showShareDialog();
+  } catch (error) { handleShareError(error); }
+}
 function openSetlistDialog(operation) {
   const form = document.getElementById('setlist-form');
   form.reset();
@@ -982,12 +1168,23 @@ function onClick(event) {
     case 'new-list': openSetlistDialog('new'); break;
     case 'rename-list': openSetlistDialog('rename'); break;
     case 'delete-list': deleteSetlist(); break;
+    case 'publish': void publishSetlist(); break;
+    case 'share-list': void showShareDialog(); break;
+    case 'open-shared': void openSharedSetlist(button.dataset.id); break;
+    case 'delete-shared': void deleteSharedSetlist(button.dataset.id, button.dataset.name); break;
     case 'export': exportSetlist(); break;
     case 'import': document.getElementById('import-file').click(); break;
     default: break;
   }
 }
 app.addEventListener('click',onClick);
+// The dialogs sit outside #app, so they need the delegate too or their buttons do nothing.
+document.getElementById('share-dialog').addEventListener('click',onClick);
+document.getElementById('forget-key').addEventListener('click',()=>{
+  forgetBandKey();
+  document.getElementById('forget-key').hidden = true;
+  notify('Clave olvidada en este dispositivo');
+});
 app.addEventListener('change', event => {
   if (event.target.id==='setlist-picker') switchSetlist(event.target.value);
   if (event.target.dataset.input==='volume') {

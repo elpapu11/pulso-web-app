@@ -55,6 +55,23 @@
         </div>
       </form>
     </dialog>
+    <dialog id="share-dialog" class="modal">
+      <div class="modal-inner">
+        <div class="modal-head">
+          <div>
+            <p class="overline">SETLISTS COMPARTIDOS</p>
+            <h2>De la banda</h2>
+          </div>
+          <button class="icon-button close-modal" type="button" data-close="share-dialog" aria-label="Cerrar">×</button>
+        </div>
+        <div id="share-list" class="share-list"></div>
+        <p class="edit-help">Cualquiera puede verlos. Para publicar o quitar hace falta la clave de la banda, que se te pide una sola vez en este dispositivo.</p>
+        <div class="modal-actions">
+          <button id="forget-key" class="button quiet" type="button" hidden>Olvidar clave aquí</button>
+          <button class="button secondary" type="button" data-close="share-dialog">Cerrar</button>
+        </div>
+      </div>
+    </dialog>
     <dialog id="setlist-dialog" class="modal">
       <form id="setlist-form" class="modal-inner">
         <div class="modal-head">

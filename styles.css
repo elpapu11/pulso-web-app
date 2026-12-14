@@ -91,6 +91,15 @@ svg { flex-shrink: 0; display: block; }
 .wake-row .player-tip { font-size: 10px; color: var(--dim); line-height: 1.4; }
 .wake-button { background: transparent; border-color: #384039; color: var(--muted); white-space: nowrap; }
 .wake-button.is-on { color: var(--lime); border-color: #596d45; }
+/* Shared setlists: where this one stands, and the list of the band's. */
+.share-status { margin: 3px 0 0; font-size: 10px; font-weight: 700; color: var(--dim); }
+.share-status.is-live { color: var(--lime); }
+.share-status.is-pending { color: #e4b73f; }
+.share-list { display: flex; flex-direction: column; gap: 7px; margin: 4px 0 12px; max-height: 46dvh; overflow-y: auto; }
+.share-row { display: flex; align-items: center; gap: 9px; padding: 9px 11px; border: 1px solid var(--border); border-radius: 11px; background: #22271f; }
+.share-row-info { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.share-row-name { font-size: 13px; font-weight: 760; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.share-row-meta { font-size: 10px; color: var(--muted); }
 .songs-card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 19px; min-width: 0; }
 .songs-card-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin: 0 0 13px; }
 .section-title { margin: 0; font-size: 16px; font-weight: 795; letter-spacing: -.03em; }

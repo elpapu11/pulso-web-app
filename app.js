@@ -91,45 +91,16 @@ function escapeHtml(value) {
   return String(value ?? '').replace(/[&<>"']/g, char => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[char]));
 }
 function id() { return globalThis.crypto?.randomUUID?.() ?? `song-${Date.now()}-${Math.random().toString(36).slice(2)}`; }
-function seededSong(title, artist, bpm) { return {id: id(), title, artist, bpm, notes: ''}; }
-// The band's setlist, shipped with the app: this is what anyone opening PULSO gets.
-// Generated from pulso-setlist-final-tocada.json, the source of truth — edit the export
-// and regenerate rather than hand-editing the list here. It carries a fixed id so that
-// publishing it updates one shared entry instead of one copy per phone.
-function initialSetlist() {
-  return {
-    id: SEED_ID,
-    name: "Setlist final · Tocada",
-    songs: [
-      seededSong("Hard to Explain", "The Strokes", 164),
-      seededSong("Fluorescent Adolescent", "Arctic Monkeys", 112),
-      seededSong("El Camino", "TOURISTA", 158),
-      seededSong("Lobo-hombre en París", "La Unión", 145),
-      seededSong("Mala Gente", "Juanes", 96),
-      seededSong("Por Qué No Se Van", "Los Prisioneros", 151),
-      seededSong("Sexo", "Los Prisioneros", 144),
-      seededSong("El Tesoro", "El Mató a un Policía Motorizado", 115),
-      seededSong("Te Lo Pido de Rodillas", "Los Iracundos", 80),
-      seededSong("You Only Live Once", "The Strokes", 121),
-      seededSong("Take Me Out", "Franz Ferdinand", 142),
-      seededSong("Reptilia", "The Strokes", 158),
-      seededSong("Don’t Look Back in Anger", "Oasis", 81),
-      seededSong("California", "Los Vaguens", 100),
-      seededSong("Ya No Quiero Más Ska", "JAS", 163),
-      seededSong("Under Cover of Darkness", "The Strokes", 200)
-    ],
-    extras: [
-      seededSong("R U Mine?", "Arctic Monkeys", 97)
-    ],
-    updatedAt: new Date().toISOString()
-  };
-}
+// A new device starts EMPTY and fills itself from the server. Shipping a repertoire in
+// the code made every fresh browser open on a setlist that looked official but was
+// whatever happened to be hard-coded at build time, and the band then had to go into
+// Compartidos by hand to find the real one. With nothing published and no connection the
+// app shows an empty state instead of inventing a repertoire.
 function defaultState() {
-  const setlist = initialSetlist();
   return {
     version: 1, mode: 'show', volume: .8, beatsPerBar: 4, wakeEnabled: true, clickSound: 'beep',
-    currentSetlistId: setlist.id, activeSongId: setlist.songs[0].id,
-    setlists: [setlist]
+    currentSetlistId: null, activeSongId: null,
+    setlists: []
   };
 }
 // One-time repair. The previous release shipped the setlist with a freshly generated id,
@@ -164,7 +135,7 @@ function adoptSyncSignature(list) {
 function loadState() {
   try {
     const data = JSON.parse(localStorage.getItem(STORAGE_KEY));
-    if (!data || data.version !== 1 || !Array.isArray(data.setlists) || !data.setlists.length) return defaultState();
+    if (!data || data.version !== 1 || !Array.isArray(data.setlists)) return defaultState();
     if (!data.setlists.every(list => list && Array.isArray(list.songs) && Array.isArray(list.extras))) return defaultState();
     adoptSeedId(data);
     data.setlists.forEach(adoptSyncSignature);
@@ -186,10 +157,13 @@ let wakeLock = null;
 let wakeFailures = 0;
 const WAKE_MAX_SILENT_TRIES = 3;
 let drag = null;
+// Returns null when the device holds no setlists at all, which is the normal state of a
+// browser that has just opened PULSO for the first time and has not synced yet.
 function currentSetlist() {
-  return state.setlists.find(item => item.id === state.currentSetlistId) || state.setlists[0];
+  return state.setlists.find(item => item.id === state.currentSetlistId) || state.setlists[0] || null;
 }
-function allSongs() { const list = currentSetlist(); return [...list.songs, ...list.extras]; }
+function hasSetlists() { return state.setlists.length > 0; }
+function allSongs() { const list = currentSetlist(); return list ? [...list.songs, ...list.extras] : []; }
 function activeSong() {
   const songs = allSongs();
   const active = songs.find(item => item.id === state.activeSongId);
@@ -197,6 +171,7 @@ function activeSong() {
 }
 function activeLocation() {
   const list = currentSetlist();
+  if (!list) return {section:'songs', index:0, count:0};
   const mainIdx = list.songs.findIndex(song => song.id === state.activeSongId);
   if (mainIdx !== -1) return {section:'songs', index: mainIdx, count: list.songs.length};
   const extraIdx = list.extras.findIndex(song => song.id === state.activeSongId);
@@ -212,7 +187,8 @@ function persistQuiet() {
 // their fields, the setlist's name. Preferences and navigation use persistQuiet: they
 // are saved just the same, they simply are not changes to what the band would receive.
 function persist() {
-  currentSetlist().updatedAt = new Date().toISOString();
+  const list = currentSetlist();
+  if (list) list.updatedAt = new Date().toISOString();
   persistQuiet();
 }
 function notify(text, error = false) {
@@ -283,6 +259,128 @@ function shareable(list) {
   return {name: list.name, songs: list.songs.map(strip), extras: list.extras.map(strip)};
 }
 let remoteIndex = null; // Last listing seen, so the dialog opens without waiting.
+// Every sync run takes a number. A response that arrives after a newer run has started is
+// dropped: with eventual consistency a slow request can easily carry older data than one
+// that overtook it, and letting it land would undo the newer answer.
+let syncGeneration = 0;
+let syncRunning = false;
+let syncDeferred = false;   // Something was held back because the metronome was playing.
+let lastSyncAt = 0;
+const SYNC_MIN_GAP = 30000; // Re-opening the app repeatedly must not turn into polling.
+
+// KV is eventually consistent: reading an older copy right after a publish is expected,
+// not a failure. The rule is simply that nothing older than what this device already took
+// from the server may replace it.
+function remoteIsNewer(entry, local) {
+  const stamp = String(entry?.updatedAt || '');
+  if (!stamp) return false;
+  if (!local) return true;
+  // A local setlist under the same id that was never published is somebody's own work.
+  // It is never overwritten automatically; Compartidos can still pull it deliberately.
+  if (!local.remoteUpdatedAt) return false;
+  return stamp > local.remoteUpdatedAt;
+}
+// Writes a fetched setlist into local storage. Returns false when it declined, so the
+// caller never reports an update that did not happen.
+function applyRemoteSetlist(remote, {force = false} = {}) {
+  if (!remote || !remote.id || !Array.isArray(remote.songs)) return false;
+  const local = state.setlists.find(item => item.id === remote.id);
+  if (local && !force) {
+    // Re-checked AFTER the await, not before it: by the time a slow response lands this
+    // device may already hold the same version or a newer one, pulled by a request that
+    // overtook this one or published from here.
+    if (local.remoteUpdatedAt && !(String(remote.updatedAt) > local.remoteUpdatedAt)) return false;
+    if (hasPendingChanges(local)) return false;
+  }
+  const target = local || {id: remote.id};
+  const stamp = new Date().toISOString();
+  Object.assign(target, {
+    name: remote.name,
+    songs: remote.songs.map(song => ({...song, id: id()})),
+    extras: (remote.extras || []).map(song => ({...song, id: id()})),
+    updatedAt: stamp, syncedAt: stamp, remoteUpdatedAt: remote.updatedAt
+  });
+  target.syncedSignature = shareSignature(target);
+  if (!local) state.setlists.push(target);
+  return true;
+}
+// Songs come back with fresh local ids, so the selection has to be re-found by name or
+// the player would jump to track one every time the band publishes a change.
+function keepActiveSong(previousTitle) {
+  if (!previousTitle) return;
+  const match = allSongs().find(song => song.title === previousTitle);
+  if (match) state.activeSongId = match.id;
+}
+// Runs on start-up, when the connection returns and when the app is brought back to the
+// front. Never writes to the server, never asks anything: the quiet half of the sync.
+async function syncFromServer({explicit = false} = {}) {
+  if (syncRunning || !navigator.onLine) return false;
+  if (!explicit && Date.now() - lastSyncAt < SYNC_MIN_GAP) return false;
+  syncRunning = true;
+  const generation = ++syncGeneration;
+  try {
+    const {setlists} = await api.index();
+    if (generation !== syncGeneration) return false; // A newer run is already in charge.
+    remoteIndex = setlists;
+    lastSyncAt = Date.now();
+    const startedEmpty = !hasSetlists();
+    const blocked = [];
+    const wanted = [];
+    syncDeferred = false;
+    for (const entry of setlists) {
+      const local = state.setlists.find(item => item.id === entry.id);
+      if (!remoteIsNewer(entry, local)) continue;
+      if (local && hasPendingChanges(local)) { blocked.push(local.name); continue; }
+      // Nothing about the setlist being played is changed underneath the drummer.
+      if (metronome.playing && local && local.id === state.currentSetlistId) {
+        syncDeferred = true;
+        continue;
+      }
+      wanted.push(entry);
+    }
+    let applied = 0;
+    if (wanted.length) {
+      const activeTitle = activeSong()?.title;
+      const results = await Promise.allSettled(wanted.map(entry => api.fetchOne(entry.id)));
+      if (generation !== syncGeneration) return false;
+      for (const result of results) {
+        if (result.status !== 'fulfilled') continue;
+        if (applyRemoteSetlist(result.value.setlist)) applied++;
+      }
+      if (applied) {
+        if (startedEmpty) {
+          // Most recently published first, so a fresh phone opens on what the band is
+          // actually rehearsing rather than on whatever sorted first.
+          const newest = [...state.setlists].sort((a, b) =>
+            String(b.remoteUpdatedAt || '').localeCompare(String(a.remoteUpdatedAt || '')))[0];
+          state.currentSetlistId = newest?.id ?? null;
+          state.activeSongId = null;
+        } else {
+          keepActiveSong(activeTitle);
+        }
+        persistQuiet();
+        render();
+        notify(startedEmpty ? 'Repertorio de la banda cargado' : 'Repertorio actualizado desde el servidor');
+      }
+    }
+    if (blocked.length) {
+      notify(`Hay una versión nueva de «${blocked[0]}» en el servidor. Ábrela desde Compartidos cuando quieras.`);
+    }
+    return applied > 0;
+  } catch {
+    return false; // Offline, server down, or a bad answer: the local copy stands.
+  } finally {
+    if (generation === syncGeneration) syncRunning = false;
+  }
+}
+// The deferred pull happens once the metronome is quiet, never during a song.
+function runDeferredSync() {
+  if (!syncDeferred || metronome.playing) return;
+  // The flag is cleared by syncFromServer itself, once it is actually looking at the
+  // index. Clearing it here would lose the deferred pull whenever that call returns
+  // early — a sync already running, or the network gone — and nothing would retry it.
+  void syncFromServer({explicit: true});
+}
 
 function normalizeCurrentSong() {
   if (!allSongs().some(song => song.id === state.activeSongId)) state.activeSongId = allSongs()[0]?.id || null;
@@ -789,6 +887,25 @@ function renderRehearsalQueue() {
     <p class="edit-help">Arrastra el ícono de puntos para cambiar el orden; también puedes usar las flechas. Edita una canción para pasarla entre secciones, cambiar su BPM, marcarla «Libre» o agregar notas.</p>
   </div>`;
 }
+// Shown when the device holds no setlists: a browser that has just met PULSO and has not
+// synced yet, or one that is offline before its first sync. It offers the three ways out
+// rather than conjuring a repertoire that nobody published.
+function renderEmptyWorkspace() {
+  const online = navigator.onLine;
+  return `<main class="main-layout mode-empty">
+    <section class="songs-card empty-workspace" aria-label="Sin repertorio">
+      <h2 class="section-title">Todavía no hay nada que tocar</h2>
+      <p class="empty-message">${online
+        ? 'Busca los setlists que la banda haya publicado, crea uno nuevo o recupera un respaldo.'
+        : 'Sin conexión no se pueden buscar los setlists de la banda. Puedes crear uno o importar un respaldo, y lo publicado aparecerá en cuanto vuelvas a tener red.'}</p>
+      <div class="library-toolbar">
+        <button class="button primary" data-action="share-list" ${online?'':'disabled'}>${icon('list',15)} Buscar los de la banda</button>
+        <button class="button quiet" data-action="new-list">${icon('plus',15)} Nuevo setlist</button>
+        <button class="button quiet" data-action="import">${icon('upload',15)} Importar respaldo</button>
+      </div>
+    </section>
+  </main>`;
+}
 function render() {
   // The trigger lives inside #app and is about to be replaced, so an open menu would be
   // left anchored to an element that no longer exists.
@@ -804,21 +921,23 @@ function render() {
     </header>
     <div class="workspace-head">
       <div class="setlist-title-block"><p class="overline">TU REPERTORIO</p>
-        <label class="setlist-selector"><select id="setlist-picker" aria-label="Seleccionar setlist">
+        ${list?`<label class="setlist-selector"><select id="setlist-picker" aria-label="Seleccionar setlist">
           ${state.setlists.map(item=>`<option value="${escapeHtml(item.id)}" ${item.id===list.id?'selected':''}>${escapeHtml(item.name)}</option>`).join('')}
         </select></label>
         <p class="setlist-subtitle">${list.songs.length} canciones · ${list.extras.length} adicionales · ${state.mode==='show'?'Modo presentación':'Modo edición'}</p>
-        <p class="share-status ${shareStatus(list).tone}" title="${escapeHtml(shareStatus(list).hint)}">${shareStatus(list).label}</p>
+        <p class="share-status ${shareStatus(list).tone}" title="${escapeHtml(shareStatus(list).hint)}">${shareStatus(list).label}</p>`
+        :`<p class="setlist-name-empty">Sin repertorio</p>
+        <p class="setlist-subtitle">Este dispositivo todavía no tiene ningún setlist</p>`}
       </div>
-      <div class="mode-switch" role="group" aria-label="Modo de uso">
+      <div class="mode-switch" role="group" aria-label="Modo de uso" ${list?'':'hidden'}>
         <button class="mode-button ${state.mode==='show'?'active':''}" data-action="mode" data-mode="show" aria-pressed="${state.mode==='show'}">${icon('headphones',15)} Show</button>
         <button class="mode-button ${state.mode==='rehearsal'?'active':''}" data-action="mode" data-mode="rehearsal" aria-pressed="${state.mode==='rehearsal'}">${icon('sliders',15)} Ensayo</button>
       </div>
     </div>
-    <main class="main-layout mode-${state.mode}">
+    ${list?`<main class="main-layout mode-${state.mode}">
       <section class="player-panel" aria-label="Metrónomo">${renderPlayer()}</section>
       <section class="songs-panel" aria-label="Lista de canciones">${state.mode==='show'?renderShowQueue():renderRehearsalQueue()}</section>
-    </main>
+    </main>`:renderEmptyWorkspace()}
     <footer class="app-footer"><span>${state.mode==='show'?'Selecciona la siguiente canción manualmente. El clic se detiene al cambiar de tema.':'Los cambios se guardan automáticamente en este dispositivo.'}</span><span class="footer-right">${icon('check',11)} Sin cuenta · Funciona offline</span></footer>
   `;
   const scroll = document.querySelector('.queue-scroll');
@@ -911,7 +1030,7 @@ function openSongDialog(songId = null, section = 'songs') {
   form.elements.artist.value = song?.artist || '';
   form.elements.bpm.value = song?.bpm ?? 120;
   form.elements.notes.value = song?.notes || '';
-  form.elements.section.value = song ? (currentSetlist().songs.some(s=>s.id===song.id)?'songs':'extras') : section;
+  form.elements.section.value = song ? (currentSetlist()?.songs.some(s=>s.id===song.id)?'songs':'extras') : section;
   document.getElementById('song-free').checked = song?.bpm === null;
   updateBpmField();
   document.getElementById('song-dialog-title').textContent = song?'Editar canción':'Nueva canción';
@@ -998,6 +1117,7 @@ function handleShareError(error) {
 }
 async function publishSetlist() {
   const list = currentSetlist();
+  if (!list) { notify('No hay ningún setlist que publicar.', true); return; }
   const key = await requireBandKey();
   if (!key) return;
   const payload = {setlist: shareable(list), expectedUpdatedAt: list.remoteUpdatedAt ?? null};
@@ -1031,69 +1151,54 @@ async function publishSetlist() {
 }
 // Pulls a shared setlist in. An id already here is refreshed in place rather than added
 // again: duplicate names with no way to tell them apart is exactly what this replaces.
+// The explicit pull, from Compartidos. Same safeguards as the automatic one, plus the
+// confirmations that only make sense when a person asked for this.
 async function openSharedSetlist(listId) {
   try {
     const {setlist} = await api.fetchOne(listId);
     const existing = state.setlists.find(item => item.id === setlist.id);
+    let force = false;
     if (existing && hasPendingChanges(existing)) {
-      const keep = !window.confirm(
+      const discard = window.confirm(
         `«${existing.name}» tiene cambios que todavía no has publicado.` +
         '\n\nAceptar: descartarlos y quedarte con la versión del servidor.' +
         '\nCancelar: dejar tus cambios como están.');
-      if (keep) return;
+      if (!discard) return;
+      force = true;
+    } else if (existing && !existing.remoteUpdatedAt) {
+      // Never published, so hasPendingChanges() cannot see it: an unpublished setlist has
+      // nothing to be pending against. Replacing it would throw away work that only lives
+      // on this device, so it is asked about explicitly.
+      const discard = window.confirm(
+        `«${existing.name}» solo existe en este dispositivo y nunca se publicó.` +
+        '\n\nAceptar: reemplazarlo por la versión del servidor y perder lo que tienes aquí.' +
+        '\nCancelar: dejarlo como está.');
+      if (!discard) return;
+      force = true;
+    } else if (existing && existing.remoteUpdatedAt
+               && !(String(setlist.updatedAt) > existing.remoteUpdatedAt)) {
+      // Either nothing changed, or KV handed back an older copy than the one this device
+      // already holds. Replacing would be a silent rollback, and saying "updated" when
+      // nothing was downloaded is worse than saying nothing.
+      document.getElementById('share-dialog')?.close();
+      notify('Ya tienes la versión más reciente de este setlist');
+      return;
     }
-    const local = existing || {id: setlist.id};
-    const stamp = new Date().toISOString();
-    Object.assign(local, {
-      name: setlist.name,
-      songs: setlist.songs.map(song => ({...song, id: id()})),
-      extras: setlist.extras.map(song => ({...song, id: id()})),
-      updatedAt: stamp, syncedAt: stamp, remoteUpdatedAt: setlist.updatedAt
-    });
-    local.syncedSignature = shareSignature(local); // Freshly pulled: nothing pending.
-    if (!existing) state.setlists.push(local);
+    const previousTitle = existing && existing.id === state.currentSetlistId
+      ? activeSong()?.title : null;
+    if (!applyRemoteSetlist(setlist, {force})) {
+      notify('Ya tienes la versión más reciente de este setlist');
+      return;
+    }
     metronome.stop();
-    state.currentSetlistId = local.id;
-    state.activeSongId = local.songs[0]?.id ?? local.extras[0]?.id ?? null;
+    state.currentSetlistId = setlist.id;
+    state.activeSongId = null;
+    keepActiveSong(previousTitle);
     persistQuiet();
     document.getElementById('share-dialog')?.close();
     render();
     notify(existing ? 'Setlist actualizado desde el servidor' : 'Setlist compartido añadido');
   } catch (error) { handleShareError(error); }
-}
-function renderShareList(entries) {
-  if (!entries.length) {
-    return '<p class="empty-message">Todavía no hay setlists compartidos. Publica uno desde «Publicar».</p>';
-  }
-  return entries.map(entry => {
-    const here = state.setlists.some(item => item.id === entry.id);
-    const when = entry.updatedAt ? new Date(entry.updatedAt).toLocaleDateString() : '';
-    return `<div class="share-row">
-      <div class="share-row-info">
-        <span class="share-row-name">${escapeHtml(entry.name || entry.id)}</span>
-        <span class="share-row-meta">${entry.songs ?? 0} canciones${entry.extras ? ` · ${entry.extras} adicionales` : ''}${when ? ` · ${when}` : ''}</span>
-      </div>
-      <button class="button small quiet" data-action="open-shared" data-id="${escapeHtml(entry.id)}">${here ? 'Actualizar' : 'Abrir'}</button>
-      <button class="icon-button" data-action="delete-shared" data-id="${escapeHtml(entry.id)}" data-name="${escapeHtml(entry.name || entry.id)}" title="Quitar de compartidos" aria-label="Quitar de compartidos">×</button>
-    </div>`;
-  }).join('');
-}
-async function showShareDialog() {
-  const dialog = document.getElementById('share-dialog');
-  const target = document.getElementById('share-list');
-  const forget = document.getElementById('forget-key');
-  forget.hidden = !bandKey();
-  if (!dialog.open) dialog.showModal();
-  if (remoteIndex) target.innerHTML = renderShareList(remoteIndex);
-  else target.innerHTML = '<p class="empty-message">Cargando…</p>';
-  try {
-    const {setlists} = await api.index();
-    remoteIndex = setlists;
-    target.innerHTML = renderShareList(setlists);
-  } catch (error) {
-    // Offline is the normal case at a venue, so this is information, not an alarm.
-    target.innerHTML = `<p class="empty-message">${escapeHtml(error.message || 'Sin conexión')}. Lo que ya tienes aquí sigue funcionando.</p>`;
-  }
 }
 async function deleteSharedSetlist(listId, name) {
   if (!window.confirm(`¿Quitar «${name}» de los setlists compartidos?\n\nSeguirá en los dispositivos que ya lo tengan.`)) return;
@@ -1122,7 +1227,10 @@ const SETLIST_DIALOG = {
 // Plain DOM, no library. It lives on <body> and is placed from the trigger's rectangle,
 // so a scrolling ancestor cannot clip it and it stays where it was put in landscape.
 const MENU_GAP = 6, MENU_MARGIN = 8;
-function moreMenuOpen() { return !document.getElementById('more-menu').hidden; }
+function moreMenuOpen() {
+  const menu = document.getElementById('more-menu');
+  return !!menu && !menu.hidden;
+}
 // Geometry only, so it can be checked without a browser: given where the button is, how
 // big the menu is and how big the window is, where does the menu go? Right-aligned to the
 // button, below it when it fits and above it when it does not — which is what happens on
@@ -1180,6 +1288,10 @@ function moveMenuFocus(step) {
 }
 function wireMoreMenu() {
   const menu = document.getElementById('more-menu');
+  // A reload can land a fresh app.js next to an index.html still coming from the cache,
+  // so every element this file reaches for at start-up is optional. Losing the overflow
+  // menu for one load is a nuisance; throwing here would be a blank screen on stage.
+  if (!menu) return;
   menu.addEventListener('click', event => {
     const item = event.target.closest('.menu-item');
     if (!item) return;
@@ -1222,8 +1334,9 @@ function openSetlistDialog(operation) {
   // Duplicating always copies, so the choice would be noise.
   document.getElementById('copy-list-label').hidden = operation !== 'new';
   document.getElementById('copy-current').checked = true;
-  form.elements.name.value = operation === 'rename' ? currentSetlist().name
-    : operation === 'duplicate' ? `Copia de ${currentSetlist().name}`.slice(0, 70) : '';
+  const current = currentSetlist();
+  form.elements.name.value = operation === 'rename' ? (current?.name ?? '')
+    : operation === 'duplicate' ? `Copia de ${current?.name ?? ''}`.slice(0, 70) : '';
   document.getElementById('setlist-dialog').showModal();
   form.elements.name.focus();
 }
@@ -1233,14 +1346,17 @@ function setlistFormSubmit(event) {
   if (!name) { notify('Escribe un nombre para el setlist.', true); return; }
   const operation = document.getElementById('setlist-operation').value;
   if (operation === 'rename') {
-    currentSetlist().name = name;
+    const current = currentSetlist();
+    if (!current) { notify('No hay ningún setlist que renombrar.', true); return; }
+    current.name = name;
     notify('Nombre guardado');
   } else {
     const existing = currentSetlist();
-    const copy = operation === 'duplicate' || document.getElementById('copy-current').checked;
+    const copy = (operation === 'duplicate' || document.getElementById('copy-current').checked) && !!existing;
     const newList = {id:id(),name, updatedAt:new Date().toISOString(),
       songs:copy?existing.songs.map(song=>({...song,id:id()})):[],
       extras:copy?existing.extras.map(song=>({...song,id:id()})):[]};
+    state.currentSetlistId = newList.id;
     state.setlists.push(newList);
     metronome.stop();
     state.currentSetlistId = newList.id;
@@ -1251,11 +1367,12 @@ function setlistFormSubmit(event) {
   persist(); render();
 }
 function deleteSetlist() {
-  if (state.setlists.length <= 1) { notify('Debe existir al menos un setlist. Puedes editarlo o crear otro.', true); return; }
-  if (!window.confirm(`¿Eliminar el setlist «${currentSetlist().name}»? Esta acción no se puede deshacer.`)) return;
+  const doomed = currentSetlist();
+  if (!doomed) return;
+  if (!window.confirm(`¿Eliminar el setlist «${doomed.name}»? Esta acción no se puede deshacer.`)) return;
   metronome.stop();
-  state.setlists = state.setlists.filter(list=>list.id!==state.currentSetlistId);
-  state.currentSetlistId = state.setlists[0].id;
+  state.setlists = state.setlists.filter(list=>list.id!==doomed.id);
+  state.currentSetlistId = state.setlists[0]?.id ?? null;
   state.activeSongId = allSongs()[0]?.id ?? null;
   persistQuiet(); render(); notify('Setlist eliminado');
 }
@@ -1268,6 +1385,7 @@ function toExportObject(list) {
 }
 function exportSetlist() {
   const list = currentSetlist();
+  if (!list) { notify('No hay ningún setlist que exportar.', true); return; }
   const json = JSON.stringify(toExportObject(list),null,2);
   const blob = new Blob([json],{type:'application/json;charset=utf-8'});
   const url = URL.createObjectURL(blob);
@@ -1313,7 +1431,7 @@ function onClick(event) {
   switch(action) {
     case 'mode': changeMode(mode); break;
     case 'toggle-play': {
-      if (metronome.playing) { metronome.stop(); render(); }
+      if (metronome.playing) { metronome.stop(); render(); runDeferredSync(); }
       else { const song=activeSong(); if (song?.bpm !== null && song) void metronome.start(song.bpm); }
       break;
     }
@@ -1342,11 +1460,12 @@ function onClick(event) {
 }
 app.addEventListener('click',onClick);
 // The dialogs sit outside #app, so they need the delegate too or their buttons do nothing.
-document.getElementById('share-dialog').addEventListener('click',onClick);
+document.getElementById('share-dialog')?.addEventListener('click',onClick);
 wireMoreMenu();
-document.getElementById('forget-key').addEventListener('click',()=>{
+document.getElementById('forget-key')?.addEventListener('click',()=>{
   forgetBandKey();
-  document.getElementById('forget-key').hidden = true;
+  const button = document.getElementById('forget-key');
+  if (button) button.hidden = true;
   notify('Clave olvidada en este dispositivo');
 });
 app.addEventListener('change', event => {
@@ -1443,9 +1562,37 @@ document.addEventListener('keydown',event=>{
   }
 });
 render();
+// Hydrating happens after the first paint, so a device with local setlists shows them
+// immediately and a brand new one sees its empty state rather than a blank screen.
+void syncFromServer({explicit: true});
+window.addEventListener('online', () => { void syncFromServer({explicit: true}); });
+// An installed PWA is resumed rather than reloaded, so coming back to the front is this
+// app's equivalent of opening it. SYNC_MIN_GAP keeps that from becoming a poll.
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible') void syncFromServer();
+});
 if (state.mode==='show') void ensureWakeLock();
 if ('serviceWorker' in navigator && (location.protocol==='https:' || location.hostname==='localhost' || location.hostname==='127.0.0.1')) {
   window.addEventListener('load',()=>{
-    navigator.serviceWorker.register('./sw.js').catch(error=>console.warn('PWA offline no disponible:',error));
+    // updateViaCache: 'none' keeps the browser from answering the worker script itself
+    // from its HTTP cache, which is how a device can stay pinned to an old worker.
+    navigator.serviceWorker.register('./sw.js',{updateViaCache:'none'}).then(registration=>{
+      // One check per load, and one more when the connection returns. No polling: the
+      // shell is network-first now, so a plain reload already picks up a new build.
+      registration.update().catch(()=>{});
+      window.addEventListener('online',()=>registration.update().catch(()=>{}));
+      // A worker that installed while this page was open takes over for the NEXT load.
+      // Nothing is reloaded automatically: a forced refresh mid-set would cut the
+      // metronome off, and the user reloading is what applies it anyway.
+      registration.addEventListener('updatefound',()=>{
+        const installing = registration.installing;
+        if (!installing) return;
+        installing.addEventListener('statechange',()=>{
+          if (installing.state === 'installed' && navigator.serviceWorker.controller) {
+            installing.postMessage?.('skip-waiting');
+          }
+        });
+      });
+    }).catch(error=>console.warn('PWA offline no disponible:',error));
   });
 }

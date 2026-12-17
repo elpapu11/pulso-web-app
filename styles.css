@@ -114,6 +114,12 @@ svg { flex-shrink: 0; display: block; }
 .menu-item:focus-visible { box-shadow: inset 0 0 0 1px var(--lime); }
 .menu-item.is-danger { color: var(--danger); }
 .menu-separator { height: 1px; margin: 4px 6px; background: var(--border-soft); }
+/* Empty workspace: same card language as the rest, just without a player beside it. */
+.main-layout.mode-empty { display: block; }
+.empty-workspace { text-align: center; padding: 30px 19px; }
+.empty-workspace .empty-message { margin: 8px auto 16px; max-width: 42ch; }
+.empty-workspace .library-toolbar { justify-content: center; margin-bottom: 0; }
+.setlist-name-empty { margin: 0; font-size: 19px; font-weight: 800; letter-spacing: -.03em; color: var(--muted); }
 .songs-card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 19px; min-width: 0; }
 .songs-card-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin: 0 0 13px; }
 .section-title { margin: 0; font-size: 16px; font-weight: 795; letter-spacing: -.03em; }

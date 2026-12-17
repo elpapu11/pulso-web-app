@@ -1,0 +1,21 @@
+# Cloudflare Pages response headers.
+# The shell must always be revalidated: the browser may keep a copy, but it has to ask
+# whether it is still current before using it. Without this a phone can sit on an old
+# app.js for as long as its heuristic cache decides to, which is exactly the failure the
+# band hit at rehearsal.
+/*
+  Cache-Control: public, max-age=0, must-revalidate
+
+# Shared setlists are live data. The Function already answers with no-store; stating it
+# here too means the /* rule above can never quietly downgrade it to a cacheable response.
+/api/*
+  Cache-Control: no-store
+
+# The worker script decides when every other file gets replaced, so it is never served
+# from a cache itself.
+/sw.js
+  Cache-Control: no-cache
+
+# Icons are content-stable and cheap to re-fetch if they ever change.
+/icons/*
+  Cache-Control: public, max-age=86400, must-revalidate
